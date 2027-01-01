@@ -39,10 +39,8 @@ def create_app(
         api_url = settings.api_database_url or settings.database_url
         admin_pool = await db.create_pool(admin_url, min_size=1, max_size=5)
         if run_migrations:
-            migrations_dir = await asyncio.to_thread(
-                lambda: Path(__file__).resolve().parents[3] / "migrations"
-            )
-            if await asyncio.to_thread(migrations_dir.is_dir):
+            migrations_dir = await asyncio.to_thread(db.find_repo_dir, "migrations")
+            if migrations_dir is not None:
                 await db.migrate(admin_pool, migrations_dir)
 
         api_pool = (
@@ -129,8 +127,8 @@ def create_app(
     app.include_router(auth_router)
     app.include_router(api_router)
 
-    dist_dir = web_dist or (Path(__file__).resolve().parents[3] / "web" / "dist")
-    if dist_dir.is_dir():
+    dist_dir = web_dist or db.find_repo_dir("web/dist")
+    if dist_dir is not None and dist_dir.is_dir():
         assets_dir = dist_dir / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")

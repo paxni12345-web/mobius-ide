@@ -44,6 +44,19 @@ async def create_connection(url: str) -> asyncpg.Connection:
     return conn
 
 
+def find_repo_dir(rel_path: str) -> Path | None:
+    """Locate a repository directory across cwd, editable checkout, and Docker /app."""
+    candidates = (
+        Path.cwd() / rel_path,
+        Path(__file__).resolve().parents[3] / rel_path,
+        Path("/app") / rel_path,
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def _list_sql_files(migrations_dir: Path) -> list[tuple[str, str]]:
     return [(f.name, f.read_text(encoding="utf-8")) for f in sorted(migrations_dir.glob("*.sql"))]
 
@@ -53,26 +66,30 @@ async def migrate(pool: asyncpg.Pool, migrations_dir: Path) -> list[str]:
     applied: list[str] = []
     sql_files = await asyncio.to_thread(_list_sql_files, migrations_dir)
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-              name text PRIMARY KEY,
-              applied_at timestamptz NOT NULL DEFAULT now()
-            )
-            """
-        )
-        rows = await conn.fetch("SELECT name FROM schema_migrations")
-        done = {str(r["name"]) for r in rows}
-        for name, sql in sql_files:
-            if name in done:
-                continue
-            async with conn.transaction():
-                await conn.execute(sql)
-                await conn.execute(
-                    "INSERT INTO schema_migrations (name) VALUES ($1)",
-                    name,
+        await conn.execute("SELECT pg_advisory_lock(842901371)")
+        try:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                  name text PRIMARY KEY,
+                  applied_at timestamptz NOT NULL DEFAULT now()
                 )
-            applied.append(name)
+                """
+            )
+            rows = await conn.fetch("SELECT name FROM schema_migrations")
+            done = {str(r["name"]) for r in rows}
+            for name, sql in sql_files:
+                if name in done:
+                    continue
+                async with conn.transaction():
+                    await conn.execute(sql)
+                    await conn.execute(
+                        "INSERT INTO schema_migrations (name) VALUES ($1)",
+                        name,
+                    )
+                applied.append(name)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(842901371)")
     return applied
 
 

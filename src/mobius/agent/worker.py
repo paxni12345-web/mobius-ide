@@ -7,7 +7,6 @@ import logging
 import os
 import signal
 import socket
-from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
@@ -119,10 +118,8 @@ async def run_worker(settings: Settings, *, owner: str | None = None) -> None:
     pool = await db.create_pool(
         db_url, min_size=1, max_size=max(10, settings.worker_concurrency * 3)
     )
-    migrations_dir = await asyncio.to_thread(
-        lambda: Path(__file__).resolve().parents[3] / "migrations"
-    )
-    if await asyncio.to_thread(migrations_dir.is_dir) and not settings.worker_database_url:
+    migrations_dir = await asyncio.to_thread(db.find_repo_dir, "migrations")
+    if migrations_dir is not None and not settings.worker_database_url:
         await db.migrate(pool, migrations_dir)
 
     http = httpx.AsyncClient(timeout=300.0)
