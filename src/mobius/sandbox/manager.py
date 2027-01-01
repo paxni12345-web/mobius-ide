@@ -344,16 +344,27 @@ class _CanaryListener:
             pass
 
     async def start(self) -> None:
+        raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            server = await asyncio.start_server(self._handle, self._requested_bind, 0)
-            self.bind_host = self._requested_bind
+            raw_sock.bind((self._requested_bind, 0))
+            raw_sock.listen(64)
+            raw_sock.setblocking(False)
         except OSError as exc:
+            raw_sock.close()
             if exc.errno != errno.EADDRNOTAVAIL:
                 raise SandboxError(f"Canary bind failed on {self._requested_bind}: {exc}") from exc
             server = await asyncio.start_server(self._handle, "0.0.0.0", 0)
             self.bind_host = "0.0.0.0"
             if self._requested_target is None:
                 self.target_host = _discover_non_loopback_ipv4()
+        else:
+            try:
+                server = await asyncio.start_server(self._handle, sock=raw_sock)
+            except OSError as exc:
+                raw_sock.close()
+                raise SandboxError(f"Canary bind failed on {self._requested_bind}: {exc}") from exc
+            self.bind_host = self._requested_bind
         self._server = server
         sock = server.sockets[0]
         self.port = int(sock.getsockname()[1])

@@ -11,7 +11,13 @@ from fastapi.testclient import TestClient
 
 from mobius.errors import ToolInputError
 from mobius.sandbox.docker import ExecResult, resolve_workspace_path
-from mobius.sandbox.manager import ExecResponse, build_run_argv, create_manager_app, kata_preflight
+from mobius.sandbox.manager import (
+    ExecResponse,
+    _CanaryListener,
+    build_run_argv,
+    create_manager_app,
+    kata_preflight,
+)
 from mobius.tools import build_default_registry
 from mobius.tools.base import ToolContext
 from tests.conftest import FakeSandbox, make_settings
@@ -151,3 +157,14 @@ def test_compose_has_no_docker_sock_on_api_or_worker() -> None:
     assert "169.254.0.0/16" in squid
     assert "127.0.0.0/8" in squid
     assert "::1/128" in squid
+
+
+async def test_canary_listener_falls_back_on_unassigned_bind_host() -> None:
+    canary = _CanaryListener("192.0.2.123")
+    await canary.start()
+    try:
+        assert canary.bind_host == "0.0.0.0"
+        assert canary.port > 0
+        assert canary.probe_hits == 0
+    finally:
+        await canary.close()
