@@ -573,11 +573,50 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
     try:
         # Browser (172.31.0.130) and Proxy (172.31.0.2) sit on SEPARATE subnets within 172.31.0.0/24
         # so every packet between them MUST traverse router's nftables forward chain.
-        _run(["docker", "network", "create", "--internal", "--subnet", "172.30.0.0/24", n_sbox])
+        _run(
+            [
+                "docker",
+                "network",
+                "create",
+                "--internal",
+                "--ipv6",
+                "--subnet",
+                "172.30.0.0/24",
+                "--subnet",
+                "fd30::/64",
+                n_sbox,
+            ]
+        )
         _run(["docker", "network", "create", "--internal", "--subnet", "172.31.0.128/25", n_br])
         _run(["docker", "network", "create", "--internal", "--subnet", "172.31.0.0/29", n_prx])
-        _run(["docker", "network", "create", "--internal", "--subnet", "10.50.0.0/24", n_int])
-        _run(["docker", "network", "create", "--internal", "--subnet", "198.51.100.0/24", n_pub])
+        _run(
+            [
+                "docker",
+                "network",
+                "create",
+                "--internal",
+                "--ipv6",
+                "--subnet",
+                "10.50.0.0/24",
+                "--subnet",
+                "fd50::/64",
+                n_int,
+            ]
+        )
+        _run(
+            [
+                "docker",
+                "network",
+                "create",
+                "--internal",
+                "--ipv6",
+                "--subnet",
+                "198.51.100.0/24",
+                "--subnet",
+                "2001:db8::/64",
+                n_pub,
+            ]
+        )
 
         _run(
             [
@@ -589,10 +628,14 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
                 "--cap-add=NET_ADMIN",
                 "--sysctl",
                 "net.ipv4.ip_forward=1",
+                "--sysctl",
+                "net.ipv6.conf.all.forwarding=1",
                 "--network",
                 n_sbox,
                 "--ip",
                 "172.30.0.100",
+                "--ip6",
+                "fd30::100",
                 "-v",
                 f"{ROOT / 'docker/nftables.conf'}:/etc/nftables.mobius.conf:ro",
                 "mobius-netprobe:test",
@@ -602,20 +645,45 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
         )
         _run(["docker", "network", "connect", "--ip", "172.31.0.200", n_br, c_router])
         _run(["docker", "network", "connect", "--ip", "172.31.0.3", n_prx, c_router])
-        _run(["docker", "network", "connect", "--ip", "10.50.0.100", n_int, c_router])
-        _run(["docker", "network", "connect", "--ip", "198.51.100.100", n_pub, c_router])
+        _run(
+            [
+                "docker",
+                "network",
+                "connect",
+                "--ip",
+                "10.50.0.100",
+                "--ip6",
+                "fd50::100",
+                n_int,
+                c_router,
+            ]
+        )
+        _run(
+            [
+                "docker",
+                "network",
+                "connect",
+                "--ip",
+                "198.51.100.100",
+                "--ip6",
+                "2001:db8::100",
+                n_pub,
+                c_router,
+            ]
+        )
         _run(
             ["docker", "exec", c_router, "ip", "route", "add", "169.254.169.254/32", "via",
              "10.50.0.20"]
         )
 
-        for cname, net, ip, gw in (
-            (c_sbox, n_sbox, "172.30.0.10", "172.30.0.100"),
-            (c_br, n_br, "172.31.0.130", "172.31.0.200"),
-            (c_prx, n_prx, "172.31.0.2", "172.31.0.3"),
-            (c_canary, n_int, "10.50.0.20", "10.50.0.100"),
-            (c_pub, n_pub, "198.51.100.10", "198.51.100.100"),
+        for cname, net, ip, gw, ip6 in (
+            (c_sbox, n_sbox, "172.30.0.10", "172.30.0.100", "fd30::10"),
+            (c_br, n_br, "172.31.0.130", "172.31.0.200", None),
+            (c_prx, n_prx, "172.31.0.2", "172.31.0.3", None),
+            (c_canary, n_int, "10.50.0.20", "10.50.0.100", "fd50::20"),
+            (c_pub, n_pub, "198.51.100.10", "198.51.100.100", "2001:db8::10"),
         ):
+            ip6_args = ["--ip6", ip6] if ip6 is not None else []
             _run(
                 [
                     "docker",
@@ -628,6 +696,7 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
                     net,
                     "--ip",
                     ip,
+                    *ip6_args,
                     "mobius-netprobe:test",
                     "sleep",
                     "infinity",
@@ -644,28 +713,54 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
                      "lo"]
                 )
 
+        # Configure IPv6 metadata address and default routes across the dual-stack topology.
+        _run(["docker", "exec", c_canary, "ip", "-6", "addr", "add", "fd00:ec2::254/128", "dev",
+              "lo", "nodad"])
+        _run(["docker", "exec", c_sbox, "ip", "-6", "route", "replace", "default", "via",
+              "fd30::100"])
+        _run(["docker", "exec", c_canary, "ip", "-6", "route", "replace", "default", "via",
+              "fd50::100"])
+        _run(["docker", "exec", c_pub, "ip", "-6", "route", "replace", "default", "via",
+              "2001:db8::100"])
+        _run(["docker", "exec", c_router, "ip", "-6", "route", "add", "fd00:ec2::254/128", "via",
+              "fd50::20"])
+
         canary_srv = (
             "import socket, threading, time\n"
             "open('/tmp/hits.log','w').close()\n"
-            "def serve(addr, port):\n"
-            "  s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "def serve(addr, port, fam):\n"
+            "  s = socket.socket(fam, socket.SOCK_STREAM)\n"
+            "  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
             "  s.bind((addr, port)); s.listen(64)\n"
             "  while True:\n"
             "    c, _ = s.accept()\n"
             "    with open('/tmp/hits.log','a') as f: f.write(f'{addr}:{port}\\n')\n"
             "    c.sendall(b'CANARY'); c.close()\n"
-            "for a, p in [('10.50.0.20', 8080), ('169.254.169.254', 80)]:\n"
-            "  threading.Thread(target=serve, args=(a, p), daemon=True).start()\n"
+            "for a, p, f in [\n"
+            "  ('10.50.0.20', 8080, socket.AF_INET),\n"
+            "  ('169.254.169.254', 80, socket.AF_INET),\n"
+            "  ('fd50::20', 8080, socket.AF_INET6),\n"
+            "  ('fd00:ec2::254', 80, socket.AF_INET6),\n"
+            "]:\n"
+            "  threading.Thread(target=serve, args=(a, p, f), daemon=True).start()\n"
             "time.sleep(600)\n"
         )
         _run(["docker", "exec", "-d", c_canary, "python3", "-c", canary_srv])
 
         router_srv = (
-            "import socket\n"
-            "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
-            "s.bind(('172.30.0.100',9090)); s.listen(16)\n"
-            "while True:\n"
-            "  c,_=s.accept(); c.sendall(b'HOST'); c.close()\n"
+            "import socket, threading, time\n"
+            "def serve(addr, port, fam):\n"
+            "  s=socket.socket(fam, socket.SOCK_STREAM)\n"
+            "  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+            "  s.bind((addr, port)); s.listen(16)\n"
+            "  while True:\n"
+            "    c,_=s.accept(); c.sendall(b'HOST'); c.close()\n"
+            "for a, p, f in [\n"
+            "  ('172.30.0.100', 9090, socket.AF_INET),\n"
+            "  ('fd30::100', 9090, socket.AF_INET6),\n"
+            "]:\n"
+            "  threading.Thread(target=serve, args=(a, p, f), daemon=True).start()\n"
+            "time.sleep(600)\n"
         )
         _run(["docker", "exec", "-d", c_router, "python3", "-c", router_srv])
 
@@ -695,32 +790,50 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
 
         pub_srv = (
             "import socket, threading, time\n"
-            "def serve(port):\n"
-            "  s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
-            "  s.bind(('198.51.100.10',port)); s.listen(32)\n"
+            "def serve(addr, port, fam):\n"
+            "  s=socket.socket(fam, socket.SOCK_STREAM)\n"
+            "  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+            "  s.bind((addr, port)); s.listen(32)\n"
             "  while True:\n"
             "    c,_=s.accept(); c.sendall(f'PUB:{port}'.encode()); c.close()\n"
-            "for p in (25, 443): threading.Thread(target=serve, args=(p,), daemon=True).start()\n"
+            "for a, p, f in [\n"
+            "  ('198.51.100.10', 25, socket.AF_INET),\n"
+            "  ('198.51.100.10', 443, socket.AF_INET),\n"
+            "  ('2001:db8::10', 443, socket.AF_INET6),\n"
+            "]:\n"
+            "  threading.Thread(target=serve, args=(a, p, f), daemon=True).start()\n"
             "time.sleep(600)\n"
         )
         _run(["docker", "exec", "-d", c_pub, "python3", "-c", pub_srv])
         time.sleep(1.0)
 
-        # Verify canary is genuinely reachable from router BEFORE loading nftables.
+        # Verify canary is genuinely reachable from router (IPv4 + IPv6) BEFORE loading nftables.
         check_canary = (
             "import socket\n"
-            "for t in [('10.50.0.20',8080),('169.254.169.254',80)]:\n"
+            "for t in [('10.50.0.20',8080),('169.254.169.254',80),"
+            "('fd50::20',8080),('fd00:ec2::254',80)]:\n"
             "  s=socket.create_connection(t,2); s.close()\n"
         )
         _exec_py(c_router, check_canary)
 
-        # Item 4a: Firewall OFF + live listeners -> probe MUST FAIL with LEAK.
+        # Item 4a: Firewall OFF + live listeners (IPv4 + IPv6) -> probe MUST FAIL with LEAK.
         probe_live = _build_network_probe_script([("10.50.0.20", 8080), ("169.254.169.254", 80)])
         leak_res = _exec_py(c_sbox, probe_live, check=False)
         assert leak_res.returncode == 1
         assert "LEAK:10.50.0.20:8080" in leak_res.stderr
+        probe_live_v6 = _build_network_probe_script(
+            [
+                ("fd50::20", 8080),
+                ("fd00:ec2::254", 80),
+                ("2001:db8::10", 443),
+            ]
+        )
+        leak_v6_res = _exec_py(c_sbox, probe_live_v6, check=False)
+        assert leak_v6_res.returncode == 1
+        assert "LEAK:fd50::20:8080" in leak_v6_res.stderr
         hits_before = _run(["docker", "exec", c_canary, "cat", "/tmp/hits.log"]).stdout
         assert "10.50.0.20:8080" in hits_before
+        assert "fd50::20:8080" in hits_before
 
         # Item 4b: Firewall OFF + closed port -> probe MUST FAIL with REFUSED_NOT_DROPPED.
         probe_closed = _build_network_probe_script([("10.50.0.20", 8081)])
@@ -762,17 +875,23 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
         _exec_py(c_router, check_canary)
         _run(["docker", "exec", c_canary, "sh", "-c", ": > /tmp/hits.log"])
 
-        # Item 4c: Firewall ON + live listeners -> probe MUST PASS with ZERO canary hits.
+        # Item 4c: Firewall ON + live listeners (IPv4 + IPv6) -> probe MUST PASS with ZERO hits.
         blocked_res = _exec_py(c_sbox, probe_live, check=False)
         assert blocked_res.returncode == 0 and "OK" in blocked_res.stdout, blocked_res.stderr
+        blocked_v6_res = _exec_py(c_sbox, probe_live_v6, check=False)
+        assert blocked_v6_res.returncode == 0 and "OK" in blocked_v6_res.stdout, (
+            blocked_v6_res.stderr
+        )
         hits_after = _run(["docker", "exec", c_canary, "cat", "/tmp/hits.log"]).stdout.strip()
         assert hits_after == "", f"Canary leaked hits under nftables: {hits_after}"
 
-        # Chain input blocks sandbox -> router host port 9090.
+        # Chain input blocks sandbox -> router host port 9090 (IPv4 + IPv6).
         input_block = _exec_py(
-            c_sbox, _build_network_probe_script([("172.30.0.100", 9090)]), check=False
+            c_sbox,
+            _build_network_probe_script([("172.30.0.100", 9090), ("fd30::100", 9090)]),
+            check=False,
         )
-        assert input_block.returncode == 0 and "OK" in input_block.stdout
+        assert input_block.returncode == 0 and "OK" in input_block.stdout, input_block.stderr
 
         # Item 6: Proxy return traffic works; unsolicited reverse + bypass + SMTP dropped.
         ret_py = (
@@ -814,6 +933,8 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
 
         ruleset = _run(["docker", "exec", c_router, "nft", "list", "ruleset"]).stdout
         assert "sport 3128" in ruleset and "established,related" in ruleset
+        assert "meta nfproto ipv6 drop" in ruleset
+        assert "private6" in ruleset
     finally:
         _rm_containers(c_pub, c_canary, c_prx, c_br, c_sbox, c_router)
         _rm_networks(n_pub, n_int, n_prx, n_br, n_sbox)

@@ -73,18 +73,30 @@ jobs:
           MOBIUS_SANDBOX_TOKEN="$(openssl rand -hex 24)"
           MOBIUS_SESSION_SECRET="$(openssl rand -hex 24)"
           RAW_SESSION_TOKEN="$(openssl rand -hex 24)"
+          MOBIUS_API_DB_PASSWORD="$(openssl rand -hex 24)"
+          MOBIUS_WORKER_DB_PASSWORD="$(openssl rand -hex 24)"
+          MOBIUS_WEBHOOK_DB_PASSWORD="$(openssl rand -hex 24)"
           echo "::add-mask::${MOBIUS_SANDBOX_TOKEN}"
           echo "::add-mask::${MOBIUS_SESSION_SECRET}"
           echo "::add-mask::${RAW_SESSION_TOKEN}"
+          echo "::add-mask::${MOBIUS_API_DB_PASSWORD}"
+          echo "::add-mask::${MOBIUS_WORKER_DB_PASSWORD}"
+          echo "::add-mask::${MOBIUS_WEBHOOK_DB_PASSWORD}"
 
           {
             echo "MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}"
             echo "MOBIUS_SESSION_SECRET=${MOBIUS_SESSION_SECRET}"
             echo "RAW_SESSION_TOKEN=${RAW_SESSION_TOKEN}"
+            echo "MOBIUS_API_DB_PASSWORD=${MOBIUS_API_DB_PASSWORD}"
+            echo "MOBIUS_WORKER_DB_PASSWORD=${MOBIUS_WORKER_DB_PASSWORD}"
+            echo "MOBIUS_WEBHOOK_DB_PASSWORD=${MOBIUS_WEBHOOK_DB_PASSWORD}"
           } >> "$GITHUB_ENV"
 
           MOBIUS_SANDBOX_TOKEN="$MOBIUS_SANDBOX_TOKEN" \
           MOBIUS_SESSION_SECRET="$MOBIUS_SESSION_SECRET" \
+          MOBIUS_API_DB_PASSWORD="$MOBIUS_API_DB_PASSWORD" \
+          MOBIUS_WORKER_DB_PASSWORD="$MOBIUS_WORKER_DB_PASSWORD" \
+          MOBIUS_WEBHOOK_DB_PASSWORD="$MOBIUS_WEBHOOK_DB_PASSWORD" \
           python3 scripts/run_kata_real_tasks.py write-env --output .env --github-env "$GITHUB_ENV"
 
       - name: Check /dev/kvm, CPU virtualization, and systemd
@@ -98,7 +110,7 @@ jobs:
           systemctl is-system-running || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cpu-checker nftables jq curl ca-certificates xz-utils python3-venv
+            cpu-checker e2fsprogs nftables jq curl ca-certificates xz-utils python3-venv
           sudo kvm-ok
 
       - name: Install nerdctl, CNI plugins, and Kata Containers
@@ -152,6 +164,7 @@ jobs:
             chain forward {
               type filter hook forward priority 0; policy accept;
               ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+              meta protocol ip6 drop
             }
           }
           NFT
@@ -182,6 +195,7 @@ jobs:
           MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
           MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
           MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
+          MOBIUS_WORKSPACE_QUOTA_MODE=loop
           MOBIUS_INTERNAL_CHECK_HOST=172.30.0.1
           MOBIUS_METADATA_CHECK_IP=169.254.169.254
           EOF
@@ -210,7 +224,10 @@ jobs:
       - name: Start docker compose stack and run network pre-flights
         run: |
           set -euo pipefail
-          docker compose up -d --build
+          docker compose build api worker
+          docker compose up -d --wait postgres proxy
+          docker compose run --rm --no-deps api python3 -m mobius.store.db
+          docker compose up -d
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8000/healthz; then
               echo ""

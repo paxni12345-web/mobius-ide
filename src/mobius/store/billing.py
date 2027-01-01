@@ -93,7 +93,7 @@ async def apply_stripe_refund_or_dispute(
     credits: int,
     event_id: str,
 ) -> bool:
-    """Debit refunded/disputed credits; shortfall clamps to 0 and suspends user."""
+    """Debit refunded/disputed credits; shortfall clamps to 0, suspends user, and cancels tasks."""
     if credits <= 0:
         return False
     async with acquire_conn(pool) as conn:
@@ -103,19 +103,6 @@ async def apply_stripe_refund_or_dispute(
             -credits,
             event_id,
         )
-        if applied:
-            # Cancel non-terminal tasks if refund shortfall disabled the user.
-            disabled = await conn.fetchval("SELECT disabled FROM users WHERE id = $1", user_id)
-            if disabled:
-                await conn.execute(
-                    """
-                    UPDATE tasks
-                    SET status = 'CANCELLED', lease_owner = NULL, lease_until = NULL
-                    WHERE user_id = $1
-                      AND status NOT IN ('DONE', 'FAILED', 'CANCELLED')
-                    """,
-                    user_id,
-                )
     return bool(applied)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -11,6 +12,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+from mobius.errors import Forbidden
 from mobius.store import artifacts as artifacts_store
 from mobius.store.artifacts import BlobStore
 from mobius.store.db import PoolOrConn, acquire_conn, user_tx
@@ -156,16 +158,39 @@ def _unlink_files(paths: list[Path]) -> None:
         path.unlink(missing_ok=True)
 
 
+def _remove_empty_dir(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 async def delete_account(
     pool: PoolOrConn,
     data_dir: Path,
     user_id: UUID,
     *,
+    session_token_hash: str,
     blob_store: BlobStore | None = None,
+    destroy_task_resources: Callable[[UUID], Awaitable[None]] | None = None,
 ) -> None:
-    """Delete user's operational data and artifact blobs while preserving ledger records."""
+    """Verify active session, destroy task volumes/containers, anonymize DB, and purge blobs."""
+    token_hash = session_token_hash.strip()
+    if not token_hash:
+        raise Forbidden("Active session required for account deletion")
+
+    task_ids: list[UUID] = []
     artifact_keys: list[str] = []
     async with user_tx(pool, user_id) as conn:
+        session_row = await conn.fetchrow("SELECT * FROM auth_lookup_session($1)", token_hash)
+        if session_row is None or bool(session_row["disabled"]) or session_row["id"] != user_id:
+            raise Forbidden("Active session does not match user")
+
+        task_rows = await conn.fetch(
+            "SELECT id FROM tasks WHERE user_id = $1",
+            user_id,
+        )
+        task_ids = [r["id"] for r in task_rows]
         art_rows = await conn.fetch(
             """
             SELECT a.id FROM artifacts a
@@ -176,10 +201,22 @@ async def delete_account(
         )
         for r in art_rows:
             artifact_keys.append(artifacts_store.artifact_key(r["id"]))
-        await conn.execute("SELECT account_anonymize_user($1)", user_id)
-    if artifact_keys:
-        store: BlobStore = (
-            blob_store if blob_store is not None else artifacts_store.LocalBlobStore(data_dir)
-        )
-        for key in artifact_keys:
-            await store.delete(key)
+
+    if destroy_task_resources is not None:
+        for tid in task_ids:
+            await destroy_task_resources(tid)
+
+    async with user_tx(pool, user_id) as conn:
+        await conn.execute("SELECT account_anonymize_user($1, $2)", user_id, token_hash)
+
+    store: BlobStore = (
+        blob_store if blob_store is not None else artifacts_store.LocalBlobStore(data_dir)
+    )
+    for key in artifact_keys:
+        await store.delete(key)
+    for tid in task_ids:
+        await store.delete(artifacts_store.screen_key(tid))
+        legacy_screen = data_dir / str(tid) / "screen.jpg"
+        legacy_screen.unlink(missing_ok=True)
+        _remove_empty_dir(data_dir / "screens" / str(tid))
+        _remove_empty_dir(data_dir / str(tid))

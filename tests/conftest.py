@@ -26,6 +26,7 @@ ADMIN_DB_URL = os.environ.get(
 )
 API_DB_URL = "postgresql://mobius_api:test_api_pw@127.0.0.1:55432/mobius_test"
 WORKER_DB_URL = "postgresql://mobius_worker:test_worker_pw@127.0.0.1:55432/mobius_test"
+WEBHOOK_DB_URL = "postgresql://mobius_webhook:test_webhook_pw@127.0.0.1:55432/mobius_test"
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
 
 
@@ -79,6 +80,8 @@ class FakeSandbox:
         self.symlinks: dict[str, str] = {}
         self.commands: list[list[str]] = []
         self.exec_handler: Any = None
+        self.destroyed: bool = False
+        self.volume_removed: bool = False
 
     def resolve(self, path: str) -> str:
         return resolve_workspace_path(path)
@@ -86,14 +89,36 @@ class FakeSandbox:
     async def ensure(self) -> None:
         return None
 
-    async def _check_realpath(self, path: str) -> str:
+    async def resolve_realpath(self, path: str) -> str:
         norm = self.resolve(path)
-        if norm in self.symlinks:
-            target = posixpath.normpath(self.symlinks[norm])
-            if target != WORKSPACE_ROOT and not target.startswith(WORKSPACE_ROOT + "/"):
-                raise ToolInputError(f"Symlink escapes /workspace: {path}")
-            return target
-        return norm
+        current = norm
+        for _ in range(8):
+            matched = False
+            # Resolve exact path or any symlinked ancestor directory under /workspace.
+            parts = current.split("/")
+            for i in range(len(parts), 1, -1):
+                prefix = "/".join(parts[:i])
+                if prefix in self.symlinks:
+                    suffix = "/".join(parts[i:])
+                    link_target = self.symlinks[prefix]
+                    if link_target.startswith("/"):
+                        current = posixpath.normpath(
+                            f"{link_target}/{suffix}" if suffix else link_target
+                        )
+                    else:
+                        parent = posixpath.dirname(prefix)
+                        base = posixpath.normpath(posixpath.join(parent, link_target))
+                        current = posixpath.normpath(f"{base}/{suffix}" if suffix else base)
+                    matched = True
+                    break
+            if not matched:
+                break
+        if current != WORKSPACE_ROOT and not current.startswith(WORKSPACE_ROOT + "/"):
+            raise ToolInputError(f"Symlink escapes /workspace: {path}")
+        return current
+
+    async def _check_realpath(self, path: str) -> str:
+        return await self.resolve_realpath(path)
 
     async def read_file(self, path: str) -> bytes:
         real = await self._check_realpath(path)
@@ -129,6 +154,9 @@ class FakeSandbox:
         return ExecResult(exit_code=0, stdout="[]\n", stderr="", timed_out=False)
 
     async def destroy(self, remove_volume: bool = False) -> None:
+        self.destroyed = True
+        if remove_volume:
+            self.volume_removed = True
         return None
 
 
@@ -155,6 +183,7 @@ class FakeBrowser:
             },
         ]
         self.calls: list[dict[str, Any]] = []
+        self.destroyed: bool = False
 
     async def ensure(self) -> None:
         return None
@@ -182,6 +211,7 @@ class FakeBrowser:
         return b"\xff\xd8\xff\xe0FAKEJPEG"
 
     async def destroy(self) -> None:
+        self.destroyed = True
         return None
 
 
@@ -190,6 +220,7 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "database_url": ADMIN_DB_URL,
         "api_database_url": API_DB_URL,
         "worker_database_url": WORKER_DB_URL,
+        "webhook_database_url": WEBHOOK_DB_URL,
         "primary_provider": "anthropic",
         "anthropic_api_key": SecretStr("sk-ant-test-secret-123456"),
         "anthropic_model": "claude-sonnet-4-test",
@@ -228,6 +259,8 @@ async def pg_pools() -> Any:
         api_password="test_api_pw",
         worker_role="mobius_worker",
         worker_password="test_worker_pw",
+        webhook_role="mobius_webhook",
+        webhook_password="test_webhook_pw",
     )
     api_pool = await db.create_pool(API_DB_URL, min_size=1, max_size=10)
     worker_pool = await db.create_pool(WORKER_DB_URL, min_size=1, max_size=15)

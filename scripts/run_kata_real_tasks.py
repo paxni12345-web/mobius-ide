@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -32,6 +33,9 @@ SECRET_ENV_NAMES: tuple[str, ...] = (
     "MOBIUS_SANDBOX_TOKEN",
     "MOBIUS_SESSION_SECRET",
     "RAW_SESSION_TOKEN",
+    "MOBIUS_API_DB_PASSWORD",
+    "MOBIUS_WORKER_DB_PASSWORD",
+    "MOBIUS_WEBHOOK_DB_PASSWORD",
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -188,8 +192,18 @@ def write_env_file(env_path: Path, env: dict[str, str]) -> dict[str, Any]:
     provider = cfg["provider"]
     model = cfg["model"]
     price = DEFAULT_PRICES.get(model, {"input_per_1k": 3, "output_per_1k": 15})
+    api_db_pw = env.get("MOBIUS_API_DB_PASSWORD", "").strip() or secrets.token_hex(24)
+    worker_db_pw = env.get("MOBIUS_WORKER_DB_PASSWORD", "").strip() or secrets.token_hex(24)
+    webhook_db_pw = env.get("MOBIUS_WEBHOOK_DB_PASSWORD", "").strip() or secrets.token_hex(24)
     lines = [
         "MOBIUS_DATABASE_URL=postgresql://postgres:postgres@postgres:5432/mobius",
+        f"MOBIUS_API_DATABASE_URL=postgresql://mobius_api:{api_db_pw}@postgres:5432/mobius",
+        f"MOBIUS_WORKER_DATABASE_URL=postgresql://mobius_worker:{worker_db_pw}@postgres:5432/mobius",
+        (
+            "MOBIUS_WEBHOOK_DATABASE_URL="
+            f"postgresql://mobius_webhook:{webhook_db_pw}@postgres:5432/mobius"
+        ),
+        "MOBIUS_ENVIRONMENT=production",
         f"MOBIUS_PRIMARY_PROVIDER={provider}",
         "MOBIUS_FALLBACK_PROVIDER=",
         f"MOBIUS_ANTHROPIC_API_KEY={cfg['anthropic_key']}",

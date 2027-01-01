@@ -29,7 +29,7 @@ jobs:
           systemctl is-system-running || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cpu-checker nftables jq curl ca-certificates xz-utils python3-venv
+            cpu-checker e2fsprogs nftables jq curl ca-certificates xz-utils python3-venv
           sudo kvm-ok
 
       - name: Install nerdctl, CNI plugins, and Kata Containers
@@ -85,6 +85,7 @@ jobs:
             chain forward {
               type filter hook forward priority 0; policy accept;
               ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+              meta protocol ip6 drop
             }
           }
           NFT
@@ -117,6 +118,8 @@ jobs:
           MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
           MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
           MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
+          MOBIUS_WORKSPACE_QUOTA_MODE=loop
+          MOBIUS_WORKSPACE_QUOTA_BYTES=67108864
           MOBIUS_INTERNAL_CHECK_HOST=172.30.0.1
           MOBIUS_METADATA_CHECK_IP=169.254.169.254
           EOF
@@ -252,6 +255,10 @@ jobs:
 
           cat <<EOF > .env
           MOBIUS_DATABASE_URL=postgresql://postgres:postgres@postgres:5432/mobius
+          MOBIUS_API_DATABASE_URL=postgresql://mobius_api:ci_api_pw_0123456789@postgres:5432/mobius
+          MOBIUS_WORKER_DATABASE_URL=postgresql://mobius_worker:ci_worker_pw_0123456789@postgres:5432/mobius
+          MOBIUS_WEBHOOK_DATABASE_URL=postgresql://mobius_webhook:ci_webhook_pw_0123456789@postgres:5432/mobius
+          MOBIUS_ENVIRONMENT=production
           MOBIUS_PRIMARY_PROVIDER=openai
           MOBIUS_FALLBACK_PROVIDER=
           MOBIUS_OPENAI_API_KEY=ci-local-driver-key
@@ -265,7 +272,10 @@ jobs:
           MOBIUS_SESSION_SECRET=ci-session-secret-0123456789abcdef
           EOF
 
-          docker compose up -d --build
+          docker compose build api worker
+          docker compose up -d --wait postgres proxy
+          docker compose run --rm --no-deps api python3 -m mobius.store.db
+          docker compose up -d
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8000/healthz; then
               echo ""
@@ -353,6 +363,36 @@ jobs:
           print("REAL_AGENT_KATA_E2E_PASSED")
           PYCHECK
           sudo nerdctl --address /run/containerd/containerd.sock ps -a | grep -F "mobius-${TASK_ID}"
+
+          echo "=== LIVE HARD DISK QUOTA TEST (64 MiB loopback ext4) ==="
+          sudo test -f "/var/lib/mobius/volumes/mobius-${TASK_ID}.img"
+          set +e
+          QUOTA_OUT="$(sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" \
+            dd if=/dev/zero of=/workspace/fill.bin bs=1M count=80 2>&1)"
+          QUOTA_RC=$?
+          set -e
+          echo "quota dd rc=${QUOTA_RC}: ${QUOTA_OUT}"
+          test "${QUOTA_RC}" -ne 0
+          echo "${QUOTA_OUT}" | grep -qi "No space left on device"
+          sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" rm -f /workspace/fill.bin
+
+          echo "=== LIVE IPV6 DISABLED TEST ==="
+          IPV6_ALL="$(sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" \
+            cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
+          echo "disable_ipv6=${IPV6_ALL}"
+          test "${IPV6_ALL}" = "1"
+
+          echo "=== LIVE ACCOUNT DELETION CLEANUP TEST ==="
+          docker compose exec -T api sh -c "mkdir -p /data/screens/${TASK_ID} && printf '\xff\xd8\xffSHOT' > /data/screens/${TASK_ID}/screen.jpg"
+          DEL_OUT="$(curl -fsS -X DELETE http://127.0.0.1:8000/v1/me \
+            -H 'Origin: https://mobius.example.com' \
+            -H "Cookie: mobius_session=${RAW_TOKEN}")"
+          echo "DELETE /v1/me response: ${DEL_OUT}"
+          echo "${DEL_OUT}" | grep -q '"deleted":true'
+          docker compose exec -T api sh -c "test ! -e /data/screens/${TASK_ID}/screen.jpg"
+          ! sudo nerdctl --address /run/containerd/containerd.sock ps -a | grep -F "mobius-${TASK_ID}"
+          sudo test ! -e "/var/lib/mobius/volumes/mobius-${TASK_ID}.img"
+          echo "REAL_KATA_HARDENING_ASSERTIONS_PASSED"
 
       - name: Diagnostics and cleanup
         if: always()

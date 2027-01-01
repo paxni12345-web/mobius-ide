@@ -25,17 +25,29 @@ class FsListTool:
     Args = FsListArgs
 
     async def run(self, ctx: ToolContext, args: FsListArgs) -> ToolOutput:
-        target = ctx.sandbox.resolve(args.path)
+        target = await ctx.sandbox.resolve_realpath(args.path)
         py = (
             "import os, pathlib, sys\n"
-            "root = pathlib.Path(sys.argv[1])\n"
+            "ws_real = os.path.realpath('/workspace')\n"
+            "def inside(p):\n"
+            "  rp = os.path.realpath(str(p))\n"
+            "  return rp == ws_real or rp.startswith(ws_real + '/')\n"
+            "root_real = os.path.realpath(sys.argv[1])\n"
+            "if root_real != ws_real and not root_real.startswith(ws_real + '/'):\n"
+            "  print('path escapes /workspace', file=sys.stderr); sys.exit(3)\n"
+            "root = pathlib.Path(root_real)\n"
             "max_depth = int(sys.argv[2])\n"
             "skip = {'.git', 'node_modules'}\n"
             "if not root.exists():\n"
             "  print('path not found', file=sys.stderr); sys.exit(2)\n"
             "out = []\n"
-            "for dirpath, dirnames, filenames in os.walk(root):\n"
-            "  dirnames[:] = sorted(d for d in dirnames if d not in skip)\n"
+            "for dirpath, dirnames, filenames in os.walk(root, followlinks=False):\n"
+            "  dirnames[:] = sorted(\n"
+            "    d for d in dirnames\n"
+            "    if d not in skip\n"
+            "    and not os.path.islink(os.path.join(dirpath, d))\n"
+            "    and inside(os.path.join(dirpath, d))\n"
+            "  )\n"
             "  rel = pathlib.Path(dirpath).relative_to(root)\n"
             "  level = 0 if str(rel) == '.' else len(rel.parts)\n"
             "  if level >= max_depth:\n"
@@ -43,6 +55,9 @@ class FsListTool:
             "  for d in dirnames:\n"
             "    out.append(str((rel / d) if str(rel) != '.' else d) + '/')\n"
             "  for f in sorted(filenames):\n"
+            "    fp = os.path.join(dirpath, f)\n"
+            "    if not inside(fp):\n"
+            "      continue\n"
             "    out.append(str((rel / f) if str(rel) != '.' else f))\n"
             "print('\\n'.join(out))\n"
         )
@@ -99,7 +114,7 @@ class FsSearchTool:
     Args = FsSearchArgs
 
     async def run(self, ctx: ToolContext, args: FsSearchArgs) -> ToolOutput:
-        target = ctx.sandbox.resolve(args.path)
+        target = await ctx.sandbox.resolve_realpath(args.path)
         res = await ctx.sandbox.exec(
             [
                 "grep",

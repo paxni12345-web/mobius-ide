@@ -109,15 +109,21 @@ class Sandbox:
             timed_out=bool(data.get("timed_out", False)),
         )
 
-    async def _realpath_checked(self, path: str) -> str:
+    async def resolve_realpath(self, path: str) -> str:
+        """Resolve symlinks inside the sandbox and verify the real target stays under /workspace."""
         target = self.resolve(path)
         res = await self.exec(["realpath", "-m", "--", target], timeout_s=10)
         if res.exit_code != 0 or res.timed_out:
             raise SandboxError(f"Failed to resolve path inside sandbox: {res.stderr.strip()}")
         resolved = res.stdout.strip()
+        if not resolved or "\n" in resolved:
+            raise ToolInputError(f"Invalid resolved path inside sandbox: {path}")
         if resolved != WORKSPACE_ROOT and not resolved.startswith(WORKSPACE_ROOT + "/"):
             raise ToolInputError(f"Symlink escapes /workspace: {path}")
         return resolved
+
+    async def _realpath_checked(self, path: str) -> str:
+        return await self.resolve_realpath(path)
 
     async def read_file(self, path: str) -> bytes:
         real = await self._realpath_checked(path)

@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     database_url: str
     api_database_url: str | None = None
     worker_database_url: str | None = None
+    webhook_database_url: str | None = None
+    environment: Literal["production", "development", "test"] = "production"
 
     primary_provider: ProviderName = "anthropic"
     fallback_provider: ProviderName | None = None
@@ -98,6 +100,7 @@ class Settings(BaseSettings):
     kata_runtime: str = "io.containerd.kata.v2"
     sandbox_data_dir: Path = Path("./data/sandbox-state")
     workspace_quota_bytes: int = 2 * 1024 * 1024 * 1024
+    workspace_quota_mode: Literal["loop", "volume"] = "loop"
     daily_egress_bytes_cap: int = 2 * 1024 * 1024 * 1024
     cpu_limit: float = 2.0
     cpu_sustained_seconds: int = 600
@@ -176,6 +179,18 @@ def validate_settings(settings: Settings) -> Settings:
         )
     if settings.max_output_tokens >= settings.context_window:
         raise ConfigError("MOBIUS_MAX_OUTPUT_TOKENS must be smaller than MOBIUS_CONTEXT_WINDOW")
+    if settings.environment == "production":
+        if not (settings.api_database_url or "").strip():
+            raise ConfigError(
+                "MOBIUS_API_DATABASE_URL is required in production (non-owner NOBYPASSRLS role)"
+            )
+        if settings.stripe_webhook_secret.get_secret_value().strip() and not (
+            settings.webhook_database_url or ""
+        ).strip():
+            raise ConfigError(
+                "MOBIUS_WEBHOOK_DATABASE_URL is required in production "
+                "when Stripe webhook is configured"
+            )
     if settings.worker_concurrency < 1:
         raise ConfigError("MOBIUS_WORKER_CONCURRENCY must be >= 1")
     return settings

@@ -117,6 +117,7 @@ table bridge mobius_icc {
   chain forward {
     type filter hook forward priority 0; policy accept;
     ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+    meta protocol ip6 drop
   }
 }
 NFT

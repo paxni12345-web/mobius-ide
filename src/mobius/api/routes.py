@@ -92,6 +92,11 @@ def _admin_pool(request: Request) -> asyncpg.Pool:
     return p
 
 
+def _webhook_pool(request: Request) -> asyncpg.Pool | None:
+    p: asyncpg.Pool | None = getattr(request.app.state, "webhook_pool", None)
+    return p
+
+
 def _limiter(request: Request) -> RateLimiter:
     rl: RateLimiter = request.app.state.rate_limiter
     return rl
@@ -388,23 +393,37 @@ async def get_tree(
         async with user_tx(_api_pool(request), user.id) as conn:
             await tasks_store.get(conn, task_id, user_id=user.id)
         sandbox = _sandbox_for(request, task_id, user_id=user.id)
-        target = sandbox.resolve(path)
+        target = await sandbox.resolve_realpath(path)
         py = (
             "import json, os, pathlib, sys\n"
-            "root = pathlib.Path(sys.argv[1])\n"
+            "ws_real = os.path.realpath('/workspace')\n"
+            "root_real = os.path.realpath(sys.argv[1])\n"
+            "if root_real != ws_real and not root_real.startswith(ws_real + '/'):\n"
+            "  print('path escapes /workspace', file=sys.stderr); sys.exit(3)\n"
+            "root = pathlib.Path(root_real)\n"
             "if not root.exists():\n"
             "  print('[]'); sys.exit(0)\n"
             "entries = []\n"
-            "for entry in sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name)):\n"
+            "for entry in sorted(root.iterdir(), key=lambda p: (p.name)):\n"
             "  if entry.name in {'.git', 'node_modules'}:\n"
             "    continue\n"
-            "  rel = os.path.relpath(entry, '/workspace')\n"
-            "  st = entry.stat()\n"
-            "  entries.append({'path': rel, 'type': 'dir' if entry.is_dir() else 'file',"
+            "  entry_real = os.path.realpath(str(entry))\n"
+            "  if entry_real != ws_real and not entry_real.startswith(ws_real + '/'):\n"
+            "    continue\n"
+            "  try:\n"
+            "    st = os.stat(entry_real)\n"
+            "  except OSError:\n"
+            "    continue\n"
+            "  is_dir = os.path.isdir(entry_real)\n"
+            "  rel = os.path.relpath(str(entry), '/workspace')\n"
+            "  entries.append({'path': rel, 'type': 'dir' if is_dir else 'file',"
             " 'size': st.st_size})\n"
+            "entries.sort(key=lambda e: (e['type'] != 'dir', e['path']))\n"
             "print(json.dumps(entries))\n"
         )
         res = await sandbox.exec(["python3", "-c", py, target], timeout_s=20)
+        if res.exit_code == 3:
+            raise ToolInputError(res.stderr.strip() or f"Path escapes /workspace: {path}")
         if res.exit_code != 0:
             raise SandboxError(res.stderr.strip() or "tree failed")
         data = json.loads(res.stdout or "[]")
@@ -723,12 +742,26 @@ async def delete_me(
     response: Response,
     user: User = Depends(current_user),  # noqa: B008
 ) -> dict[str, bool]:
-    await users_store.delete_account(
-        _api_pool(request),
-        _settings(request).data_dir,
-        user.id,
-        blob_store=_blob_store(request),
-    )
+    raw_token = request.cookies.get(SESSION_COOKIE)
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    async def _destroy_task_resources(tid: UUID) -> None:
+        await _sandbox_for(request, tid, user_id=user.id).destroy(remove_volume=True)
+        await _browser_for(request, tid, user_id=user.id).destroy()
+
+    try:
+        await users_store.delete_account(
+            _api_pool(request),
+            _settings(request).data_dir,
+            user.id,
+            session_token_hash=users_store.hash_session_token(raw_token),
+            blob_store=_blob_store(request),
+            destroy_task_resources=_destroy_task_resources,
+        )
+    except Exception as exc:
+        _raise_http(exc)
+        raise AssertionError("unreachable") from exc
     response.delete_cookie(SESSION_COOKIE)
     return {"deleted": True}
 
@@ -808,7 +841,12 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
     )
     etype = str(event_dict.get("type", ""))
     data_obj = event_dict.get("data", {}).get("object", {})
-    pool = _api_pool(request)
+    pool = _webhook_pool(request)
+    if pool is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Stripe webhook database role not configured",
+        )
     applied = False
 
     if etype in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:

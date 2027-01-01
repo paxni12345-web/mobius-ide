@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 from uuid import UUID
 
 import asyncpg
 
+from mobius.errors import ConfigError
+
 type PoolOrConn = asyncpg.Pool | asyncpg.Connection
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+RLS_TABLES: tuple[str, ...] = (
+    "tasks",
+    "events",
+    "tool_calls",
+    "artifacts",
+    "memories",
+    "sessions",
+    "ledger",
+    "balances",
+    "reservations",
+)
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -151,12 +166,16 @@ async def setup_roles(
     api_password: str,
     worker_role: str = "mobius_worker",
     worker_password: str,
+    webhook_role: str = "mobius_webhook",
+    webhook_password: str,
 ) -> None:
-    """Create/update non-owner NOBYPASSRLS API role and separate worker role."""
+    """Create/update non-owner NOBYPASSRLS API role, worker role, and webhook-only role."""
     api = _quote_ident(api_role)
     worker = _quote_ident(worker_role)
+    webhook = _quote_ident(webhook_role)
     api_pw = _quote_literal(api_password)
     worker_pw = _quote_literal(worker_password)
+    webhook_pw = _quote_literal(webhook_password)
     async with pool.acquire() as conn:
         await conn.execute(
             f"""
@@ -176,11 +195,21 @@ async def setup_roles(
                 ALTER ROLE {worker} WITH LOGIN PASSWORD {worker_pw}
                   NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS;
               END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{webhook}') THEN
+                CREATE ROLE {webhook} LOGIN PASSWORD {webhook_pw}
+                  NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+              ELSE
+                ALTER ROLE {webhook} WITH LOGIN PASSWORD {webhook_pw}
+                  NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+              END IF;
             END
             $$;
             """  # noqa: S608
         )
-        await conn.execute(f"GRANT USAGE ON SCHEMA public TO {api}, {worker}")
+        # Ensure webhook holds zero direct table or sequence privileges.
+        await conn.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {webhook}")
+        await conn.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {webhook}")
+        await conn.execute(f"GRANT USAGE ON SCHEMA public TO {api}, {worker}, {webhook}")
         await conn.execute(
             f"""
             GRANT SELECT, INSERT, UPDATE, DELETE ON
@@ -188,7 +217,9 @@ async def setup_roles(
             TO {api}, {worker}
             """
         )
-        await conn.execute(f"GRANT SELECT, INSERT, DELETE ON sessions TO {api}, {worker}")
+        await conn.execute(f"REVOKE SELECT, UPDATE, DELETE ON sessions FROM {api}")
+        await conn.execute(f"GRANT INSERT ON sessions TO {api}")
+        await conn.execute(f"GRANT SELECT, INSERT, DELETE ON sessions TO {worker}")
         await conn.execute(f"GRANT SELECT ON users TO {api}")
         await conn.execute(f"GRANT SELECT, INSERT, UPDATE ON users TO {worker}")
         await conn.execute(f"GRANT SELECT, INSERT ON audit_log TO {api}, {worker}")
@@ -198,19 +229,173 @@ async def setup_roles(
             f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {api}, {worker}"
         )
         await conn.execute(
+            """
+            REVOKE ALL ON FUNCTION
+              auth_lookup_session(text),
+              auth_upsert_google_user(uuid, text, text),
+              auth_delete_session(text),
+              webhook_apply_credit(uuid, bigint, text, text),
+              account_anonymize_user(uuid, text)
+            FROM PUBLIC
+            """
+        )
+        await conn.execute(
+            f"""
+            REVOKE ALL ON FUNCTION
+              webhook_apply_credit(uuid, bigint, text, text)
+            FROM {api}
+            """
+        )
+        await conn.execute(
+            f"""
+            REVOKE ALL ON FUNCTION
+              auth_lookup_session(text),
+              auth_upsert_google_user(uuid, text, text),
+              auth_delete_session(text),
+              webhook_apply_credit(uuid, bigint, text, text),
+              account_anonymize_user(uuid, text)
+            FROM {worker}
+            """
+        )
+        await conn.execute(
+            f"""
+            REVOKE ALL ON FUNCTION
+              auth_lookup_session(text),
+              auth_upsert_google_user(uuid, text, text),
+              auth_delete_session(text),
+              account_anonymize_user(uuid, text)
+            FROM {webhook}
+            """
+        )
+        await conn.execute(
             f"""
             GRANT EXECUTE ON FUNCTION
               mobius_current_user_id(),
               auth_lookup_session(text),
               auth_upsert_google_user(uuid, text, text),
               auth_delete_session(text),
-              webhook_apply_credit(uuid, bigint, text, text),
-              account_anonymize_user(uuid)
-            TO {api}, {worker}
+              account_anonymize_user(uuid, text)
+            TO {api}
             """
         )
+        await conn.execute(f"GRANT EXECUTE ON FUNCTION mobius_current_user_id() TO {worker}")
+        await conn.execute(
+            f"""
+            GRANT EXECUTE ON FUNCTION
+              webhook_apply_credit(uuid, bigint, text, text)
+            TO {webhook}
+            """
+        )
+
+
+async def verify_api_role_rls(pool: asyncpg.Pool, *, role_label: str = "API") -> None:
+    """Fail closed if the connected role is superuser, BYPASSRLS, member of one, or table owner."""
+    async with pool.acquire() as conn:
+        role_row = await conn.fetchrow(
+            """
+            SELECT current_user AS rolname, r.rolsuper, r.rolbypassrls
+            FROM pg_roles r
+            WHERE r.rolname = current_user
+            """
+        )
+        if role_row is None:
+            raise ConfigError(f"{role_label} database role lookup failed")
+        rolname = str(role_row["rolname"])
+        if bool(role_row["rolsuper"]):
+            raise ConfigError(
+                f"{role_label} database role {rolname!r} is SUPERUSER and bypasses RLS"
+            )
+        if bool(role_row["rolbypassrls"]):
+            raise ConfigError(
+                f"{role_label} database role {rolname!r} has BYPASSRLS and bypasses RLS"
+            )
+
+        member_row = await conn.fetchrow(
+            """
+            SELECT rolname
+            FROM pg_roles
+            WHERE (rolsuper OR rolbypassrls)
+              AND rolname <> current_user
+              AND pg_has_role(current_user, oid, 'MEMBER')
+            LIMIT 1
+            """
+        )
+        if member_row is not None:
+            raise ConfigError(
+                f"{role_label} database role {rolname!r} is a member of privileged role "
+                f"{str(member_row['rolname'])!r} and could escalate to bypass RLS"
+            )
+
+        owner_row = await conn.fetchrow(
+            """
+            SELECT tablename
+            FROM pg_tables
+            WHERE schemaname = 'public'
+              AND tablename = ANY($1::text[])
+              AND tableowner = current_user
+            LIMIT 1
+            """,
+            list(RLS_TABLES),
+        )
+        if owner_row is not None:
+            raise ConfigError(
+                f"{role_label} database role {rolname!r} owns tenant table "
+                f"{str(owner_row['tablename'])!r}; use a non-owner role"
+            )
+
+
+def _parse_role_credentials(url: str, env_name: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    user = unquote(parsed.username or "").strip()
+    password = unquote(parsed.password or "")
+    if not user or not password:
+        raise ConfigError(f"{env_name} must include both username and password")
+    _quote_ident(user)
+    return user, password
+
+
+async def bootstrap_database_from_env() -> None:
+    """Apply migrations and provision least-privilege API, worker, and webhook roles from env."""
+    admin_url = os.environ.get("MOBIUS_DATABASE_URL", "").strip()
+    api_url = os.environ.get("MOBIUS_API_DATABASE_URL", "").strip()
+    worker_url = os.environ.get("MOBIUS_WORKER_DATABASE_URL", "").strip()
+    webhook_url = os.environ.get("MOBIUS_WEBHOOK_DATABASE_URL", "").strip()
+    if not admin_url:
+        raise ConfigError("MOBIUS_DATABASE_URL is required")
+    api_role, api_password = _parse_role_credentials(api_url, "MOBIUS_API_DATABASE_URL")
+    worker_role, worker_password = _parse_role_credentials(worker_url, "MOBIUS_WORKER_DATABASE_URL")
+    webhook_role, webhook_password = _parse_role_credentials(
+        webhook_url, "MOBIUS_WEBHOOK_DATABASE_URL"
+    )
+
+    migrations_dir = find_repo_dir("migrations")
+    if migrations_dir is None:
+        raise ConfigError("migrations directory not found")
+
+    pool = await create_pool(admin_url, min_size=1, max_size=2)
+    try:
+        applied = await migrate(pool, migrations_dir)
+        await setup_roles(
+            pool,
+            api_role=api_role,
+            api_password=api_password,
+            worker_role=worker_role,
+            worker_password=worker_password,
+            webhook_role=webhook_role,
+            webhook_password=webhook_password,
+        )
+        print(
+            f"Database bootstrapped: migrations_applied={len(applied)} "
+            f"roles=({api_role},{worker_role},{webhook_role})"
+        )
+    finally:
+        await pool.close()
 
 
 def row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
     """Convert an asyncpg Record to a plain dict."""
     return dict(row)
+
+
+if __name__ == "__main__":
+    asyncio.run(bootstrap_database_from_env())

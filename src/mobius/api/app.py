@@ -19,6 +19,7 @@ from mobius.api.limits import RateLimiter
 from mobius.api.notifier import Notifier
 from mobius.api.routes import router as api_router
 from mobius.config import Settings, load_settings
+from mobius.errors import ConfigError
 from mobius.logging import configure_logging, register_secrets
 from mobius.store import artifacts as artifacts_store
 from mobius.store import db
@@ -36,18 +37,51 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         admin_url = settings.database_url
-        api_url = settings.api_database_url or settings.database_url
-        admin_pool = await db.create_pool(admin_url, min_size=1, max_size=5)
-        if run_migrations:
-            migrations_dir = await asyncio.to_thread(db.find_repo_dir, "migrations")
-            if migrations_dir is not None:
-                await db.migrate(admin_pool, migrations_dir)
+        api_url_raw = (settings.api_database_url or "").strip()
+        webhook_url_raw = (settings.webhook_database_url or "").strip()
+        if settings.environment == "production":
+            if not api_url_raw:
+                raise ConfigError(
+                    "MOBIUS_API_DATABASE_URL is required in production (non-owner NOBYPASSRLS role)"
+                )
+            if settings.stripe_webhook_secret.get_secret_value().strip() and not webhook_url_raw:
+                raise ConfigError(
+                    "MOBIUS_WEBHOOK_DATABASE_URL is required in production "
+                    "when Stripe webhook is configured"
+                )
 
-        api_pool = (
-            await db.create_pool(api_url, min_size=1, max_size=15)
-            if api_url != admin_url
-            else admin_pool
-        )
+        api_url = api_url_raw or admin_url
+        admin_pool = await db.create_pool(admin_url, min_size=1, max_size=5)
+        api_pool = admin_pool
+        webhook_pool = None
+        try:
+            if run_migrations:
+                migrations_dir = await asyncio.to_thread(db.find_repo_dir, "migrations")
+                if migrations_dir is not None:
+                    await db.migrate(admin_pool, migrations_dir)
+
+            if api_url != admin_url:
+                api_pool = await db.create_pool(api_url, min_size=1, max_size=15)
+            if webhook_url_raw:
+                if webhook_url_raw == admin_url:
+                    webhook_pool = admin_pool
+                elif webhook_url_raw == api_url:
+                    webhook_pool = api_pool
+                else:
+                    webhook_pool = await db.create_pool(webhook_url_raw, min_size=1, max_size=5)
+
+            if settings.environment == "production":
+                await db.verify_api_role_rls(api_pool, role_label="API")
+                if webhook_pool is not None:
+                    await db.verify_api_role_rls(webhook_pool, role_label="Webhook")
+        except BaseException:
+            if webhook_pool is not None and webhook_pool not in (admin_pool, api_pool):
+                await webhook_pool.close()
+            if api_pool is not admin_pool:
+                await api_pool.close()
+            await admin_pool.close()
+            raise
+
         notifier = Notifier(admin_url)
         await notifier.start()
         http = httpx.AsyncClient(timeout=30.0)
@@ -56,6 +90,7 @@ def create_app(
 
         app.state.admin_pool = admin_pool
         app.state.api_pool = api_pool
+        app.state.webhook_pool = webhook_pool
         app.state.notifier = notifier
         app.state.http = http
         app.state.sandbox_http = sandbox_http
@@ -67,6 +102,8 @@ def create_app(
             await notifier.stop()
             await sandbox_http.aclose()
             await http.aclose()
+            if webhook_pool is not None and webhook_pool not in (admin_pool, api_pool):
+                await webhook_pool.close()
             if api_pool is not admin_pool:
                 await api_pool.close()
             await admin_pool.close()

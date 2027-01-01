@@ -128,6 +128,10 @@ def test_write_env_file_permissions_and_provider_selection(tmp_path: Path) -> No
     env_text = env_path.read_text(encoding="utf-8")
     assert "MOBIUS_EGRESS_PROXY=http://proxy-internal:3128" in env_text
     assert "MOBIUS_PRIMARY_PROVIDER=anthropic" in env_text
+    assert "MOBIUS_ENVIRONMENT=production" in env_text
+    assert "MOBIUS_API_DATABASE_URL=postgresql://mobius_api:" in env_text
+    assert "MOBIUS_WORKER_DATABASE_URL=postgresql://mobius_worker:" in env_text
+    assert "MOBIUS_WEBHOOK_DATABASE_URL=postgresql://mobius_webhook:" in env_text
 
     # Explicit OpenAI selection works even when Anthropic key is also present.
     meta_oai = mod.write_env_file(

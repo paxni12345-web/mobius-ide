@@ -41,6 +41,7 @@ from mobius.store import db
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_BYTES = 1024 * 1024  # 1 MB cap per spec 05
+MIN_WORKSPACE_QUOTA_BYTES = 4 * 1024 * 1024  # 4 MiB minimum for ext4 loopback image
 DEFAULT_RUNTIME_BIN = "nerdctl"
 KATA_RUNTIME = "io.containerd.kata.v2"
 
@@ -156,7 +157,13 @@ def volume_name(task_id: UUID) -> str:
     return f"mobius-{task_id}"
 
 
-def build_run_argv(settings: Settings, task_id: UUID, kind: BoxKind) -> list[str]:
+def build_run_argv(
+    settings: Settings,
+    task_id: UUID,
+    kind: BoxKind,
+    *,
+    workspace_source: str | None = None,
+) -> list[str]:
     """Build immutable nerdctl + Kata run arguments (request cannot override flags/images)."""
     cname = container_name(task_id, kind)
     vol = volume_name(task_id)
@@ -180,6 +187,10 @@ def build_run_argv(settings: Settings, task_id: UUID, kind: BoxKind) -> list[str
         "/tmp",  # noqa: S108
         "--env",
         "HOME=/tmp",
+        "--sysctl",
+        "net.ipv6.conf.all.disable_ipv6=1",
+        "--sysctl",
+        "net.ipv6.conf.default.disable_ipv6=1",
         "--memory",
         "2g",
         "--cpus",
@@ -190,6 +201,7 @@ def build_run_argv(settings: Settings, task_id: UUID, kind: BoxKind) -> list[str
         "1000:1000",
     ]
     if kind == "sandbox":
+        ws_mount = workspace_source or vol
         return [
             *base,
             "--network",
@@ -205,7 +217,7 @@ def build_run_argv(settings: Settings, task_id: UUID, kind: BoxKind) -> list[str
             "--env",
             "PATH=/workspace/.local/bin:/workspace/.npm-global/bin:/usr/local/bin:/usr/bin:/bin",
             "-v",
-            f"{vol}:/workspace",
+            f"{ws_mount}:/workspace",
             "-w",
             "/workspace",
             settings.sandbox_image,
@@ -542,6 +554,7 @@ class RuntimeController:
         self._boxes: dict[tuple[UUID, BoxKind], BoxRecord] = {}
         self._locks: dict[tuple[UUID, BoxKind], asyncio.Lock] = {}
         self._state_dir = Path(settings.sandbox_data_dir)
+        self._volumes_dir = self._state_dir / "volumes"
         self._volumes_file = self._state_dir / "sandbox_volumes.json"
         self._quotas_file = self._state_dir / "sandbox_quotas.json"
         self._volume_timestamps: dict[str, float] = {
@@ -627,45 +640,183 @@ class RuntimeController:
         self._volume_timestamps[vol] = self._wall_clock()
         await self._persist_volumes()
 
-    async def _create_volume(self, vol: str) -> None:
-        size_mb = max(1, self._settings.workspace_quota_bytes // (1024 * 1024))
-        res: ExecResponse = await self._runner(
-            [DEFAULT_RUNTIME_BIN, "volume", "create", "--opt", f"size={size_mb}m", vol],
-            timeout_s=15,
-            stdin_bytes=None,
-        )
-        if res.exit_code != 0:
-            logger.warning(
-                "Volume quota option size=%sm unsupported (%s); falling back to plain create",
-                size_mb,
-                res.stderr.strip(),
-            )
-            fallback: ExecResponse = await self._runner(
-                [DEFAULT_RUNTIME_BIN, "volume", "create", vol],
-                timeout_s=15,
-                stdin_bytes=None,
-            )
-            if fallback.exit_code != 0:
-                raise SandboxError(f"Failed to create volume {vol}: {fallback.stderr.strip()}")
-        insp: ExecResponse = await self._runner(
-            [DEFAULT_RUNTIME_BIN, "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
+    def _loop_image_path(self, vol: str) -> Path:
+        return self._volumes_dir / f"{vol}.img"
+
+    def _loop_mount_path(self, vol: str) -> Path:
+        return self._volumes_dir / vol
+
+    async def _unmount_loop_volume(self, vol: str, *, strict: bool = False) -> None:
+        mnt_path = self._loop_mount_path(vol)
+        check: ExecResponse = await self._runner(
+            ["mountpoint", "-q", str(mnt_path)],
             timeout_s=10,
             stdin_bytes=None,
         )
-        if insp.exit_code == 0:
-            mp = insp.stdout.strip()
-            if mp:
-                def _fix_perms(path_str: str) -> None:
-                    p = Path(path_str)
-                    if p.is_dir():
-                        os.chown(p, 1000, 1000)
-                        os.chmod(p, 0o700)
+        if check.exit_code != 0:
+            return
+        umnt: ExecResponse = await self._runner(
+            ["umount", str(mnt_path)],
+            timeout_s=30,
+            stdin_bytes=None,
+        )
+        if umnt.exit_code != 0 and strict:
+            raise SandboxError(
+                f"Failed to unmount workspace volume {vol} ({mnt_path}): {umnt.stderr.strip()}"
+            )
 
-                try:
-                    await asyncio.to_thread(_fix_perms, mp)
-                except OSError as exc:
-                    logger.warning("Failed setting ownership on volume %s (%s): %s", vol, mp, exc)
+    async def _ensure_workspace_volume(self, vol: str) -> str:
+        quota_bytes = int(self._settings.workspace_quota_bytes)
+        if quota_bytes < MIN_WORKSPACE_QUOTA_BYTES:
+            raise SandboxError(
+                f"workspace_quota_bytes ({quota_bytes}) must be >= {MIN_WORKSPACE_QUOTA_BYTES}"
+            )
+        mode = self._settings.workspace_quota_mode
+        if mode == "volume":
+            size_mb = max(1, quota_bytes // (1024 * 1024))
+            res: ExecResponse = await self._runner(
+                [DEFAULT_RUNTIME_BIN, "volume", "create", "--opt", f"size={size_mb}m", vol],
+                timeout_s=15,
+                stdin_bytes=None,
+            )
+            if res.exit_code != 0:
+                raise SandboxError(
+                    f"Hard workspace disk quota failed for {vol} (size={size_mb}m): "
+                    f"{res.stderr.strip()}; refusing to fall back to unlimited volume"
+                )
+            insp: ExecResponse = await self._runner(
+                [DEFAULT_RUNTIME_BIN, "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
+                timeout_s=10,
+                stdin_bytes=None,
+            )
+            if insp.exit_code == 0:
+                mp = insp.stdout.strip()
+                if mp:
+                    def _fix_perms(path_str: str) -> None:
+                        p = Path(path_str)
+                        if p.is_dir():
+                            os.chown(p, 1000, 1000)
+                            os.chmod(p, 0o700)
+
+                    try:
+                        await asyncio.to_thread(_fix_perms, mp)
+                    except OSError as exc:
+                        raise SandboxError(
+                            f"Failed setting ownership on volume {vol} ({mp}): {exc}"
+                        ) from exc
+            await self._touch_volume(vol)
+            return vol
+
+        img_path = self._loop_image_path(vol)
+        mnt_path = self._loop_mount_path(vol)
+
+        def _prepare_dirs() -> bool:
+            self._volumes_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self._volumes_dir, 0o700)
+            mnt_path.mkdir(parents=True, exist_ok=True)
+            os.chmod(mnt_path, 0o700)
+            return img_path.exists()
+
+        img_exists = await asyncio.to_thread(_prepare_dirs)
+        check_mnt: ExecResponse = await self._runner(
+            ["mountpoint", "-q", str(mnt_path)],
+            timeout_s=10,
+            stdin_bytes=None,
+        )
+        if check_mnt.exit_code != 0:
+            created_img = False
+            if not img_exists:
+                trunc: ExecResponse = await self._runner(
+                    ["truncate", "-s", str(quota_bytes), str(img_path)],
+                    timeout_s=15,
+                    stdin_bytes=None,
+                )
+                if trunc.exit_code != 0:
+                    await asyncio.to_thread(img_path.unlink, True)
+                    raise SandboxError(
+                        f"Failed to allocate hard quota image for {vol}: {trunc.stderr.strip()}"
+                    )
+                mkfs: ExecResponse = await self._runner(
+                    ["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "mobius", str(img_path)],
+                    timeout_s=60,
+                    stdin_bytes=None,
+                )
+                if mkfs.exit_code != 0:
+                    await asyncio.to_thread(img_path.unlink, True)
+                    raise SandboxError(
+                        f"Failed to format hard quota ext4 image for {vol}: {mkfs.stderr.strip()}"
+                    )
+                created_img = True
+
+            mnt: ExecResponse = await self._runner(
+                ["mount", "-o", "loop,nodev,nosuid", str(img_path), str(mnt_path)],
+                timeout_s=30,
+                stdin_bytes=None,
+            )
+            if mnt.exit_code != 0:
+                if created_img:
+                    await asyncio.to_thread(img_path.unlink, True)
+                raise SandboxError(
+                    f"Failed to mount hard quota loopback volume {vol}: {mnt.stderr.strip()}; "
+                    "refusing to fall back to unlimited volume"
+                )
+            chown_res: ExecResponse = await self._runner(
+                ["chown", "1000:1000", str(mnt_path)],
+                timeout_s=10,
+                stdin_bytes=None,
+            )
+            if chown_res.exit_code != 0:
+                await self._unmount_loop_volume(vol, strict=False)
+                if created_img:
+                    await asyncio.to_thread(img_path.unlink, True)
+                raise SandboxError(
+                    f"Failed to chown hard quota volume {vol}: {chown_res.stderr.strip()}"
+                )
+            chmod_res: ExecResponse = await self._runner(
+                ["chmod", "0700", str(mnt_path)],
+                timeout_s=10,
+                stdin_bytes=None,
+            )
+            if chmod_res.exit_code != 0:
+                await self._unmount_loop_volume(vol, strict=False)
+                if created_img:
+                    await asyncio.to_thread(img_path.unlink, True)
+                raise SandboxError(
+                    f"Failed to chmod hard quota volume {vol}: {chmod_res.stderr.strip()}"
+                )
+
         await self._touch_volume(vol)
+        return str(mnt_path)
+
+    async def _delete_workspace_volume(self, vol: str) -> bool:
+        if self._settings.workspace_quota_mode == "loop":
+            await self._unmount_loop_volume(vol, strict=True)
+            img_path = self._loop_image_path(vol)
+            mnt_path = self._loop_mount_path(vol)
+
+            def _remove_loop_files() -> bool:
+                existed = img_path.exists() or mnt_path.exists()
+                img_path.unlink(missing_ok=True)
+                try:
+                    mnt_path.rmdir()
+                except OSError:
+                    pass
+                return existed
+
+            removed_local = await asyncio.to_thread(_remove_loop_files)
+            rm: ExecResponse = await self._runner(
+                [DEFAULT_RUNTIME_BIN, "volume", "rm", "-f", vol],
+                timeout_s=30,
+                stdin_bytes=None,
+            )
+            return bool(removed_local or rm.exit_code == 0)
+
+        rm = await self._runner(
+            [DEFAULT_RUNTIME_BIN, "volume", "rm", "-f", vol],
+            timeout_s=30,
+            stdin_bytes=None,
+        )
+        return bool(rm.exit_code == 0)
 
     async def check_workspace_quota(self, task_id: UUID) -> int:
         """Measure /workspace disk usage and raise QuotaExceededError above quota (spec 20)."""
@@ -713,6 +864,8 @@ class RuntimeController:
             )
             if inspect.exit_code == 0:
                 if inspect.stdout.strip().lower() != "true":
+                    if kind == "sandbox" and self._settings.workspace_quota_mode == "loop":
+                        await self._ensure_workspace_volume(vol)
                     started: ExecResponse = await self._runner(
                         [DEFAULT_RUNTIME_BIN, "start", cname],
                         timeout_s=30,
@@ -721,9 +874,15 @@ class RuntimeController:
                     if started.exit_code != 0:
                         raise SandboxError(f"Failed to start {cname}: {started.stderr.strip()}")
             else:
+                ws_source: str | None = None
                 if kind == "sandbox":
-                    await self._create_volume(vol)
-                run_argv = build_run_argv(self._settings, task_id, kind)
+                    ws_source = await self._ensure_workspace_volume(vol)
+                run_argv = build_run_argv(
+                    self._settings,
+                    task_id,
+                    kind,
+                    workspace_source=ws_source,
+                )
                 created: ExecResponse = await self._runner(run_argv, timeout_s=60, stdin_bytes=None)
                 if created.exit_code != 0:
                     raise SandboxError(f"Failed to create {cname}: {created.stderr.strip()}")
@@ -785,14 +944,13 @@ class RuntimeController:
                 timeout_s=30,
                 stdin_bytes=None,
             )
-            if remove_volume and kind == "sandbox":
-                await self._runner(
-                    [DEFAULT_RUNTIME_BIN, "volume", "rm", "-f", vol],
-                    timeout_s=30,
-                    stdin_bytes=None,
-                )
-                self._volume_timestamps.pop(vol, None)
-                await self._persist_volumes()
+            if kind == "sandbox":
+                if remove_volume:
+                    await self._delete_workspace_volume(vol)
+                    self._volume_timestamps.pop(vol, None)
+                    await self._persist_volumes()
+                elif self._settings.workspace_quota_mode == "loop":
+                    await self._unmount_loop_volume(vol, strict=False)
             self._boxes.pop(key, None)
             return rm.exit_code == 0
 
@@ -810,19 +968,30 @@ class RuntimeController:
         """Delete workspace volumes unused past volume_retention_days (spec 20)."""
         cutoff = self._wall_clock() - (self._settings.volume_retention_days * 86400)
         active_vols = {rec.volume for rec in self._boxes.values() if rec.kind == "sandbox"}
-        listed: ExecResponse = await self._runner(
-            [DEFAULT_RUNTIME_BIN, "volume", "ls", "-q"],
-            timeout_s=15,
-            stdin_bytes=None,
-        )
         all_vols = set(self._volume_timestamps.keys())
-        if listed.exit_code == 0:
-            for line in listed.stdout.splitlines():
-                v = line.strip()
-                if v.startswith("mobius-"):
-                    all_vols.add(v)
-                    if v not in self._volume_timestamps:
-                        self._volume_timestamps[v] = self._wall_clock()
+        if self._settings.workspace_quota_mode == "loop":
+            def _list_loop_imgs() -> list[str]:
+                if not self._volumes_dir.is_dir():
+                    return []
+                return [p.stem for p in self._volumes_dir.glob("mobius-*.img")]
+
+            for v in await asyncio.to_thread(_list_loop_imgs):
+                all_vols.add(v)
+                if v not in self._volume_timestamps:
+                    self._volume_timestamps[v] = self._wall_clock()
+        else:
+            listed: ExecResponse = await self._runner(
+                [DEFAULT_RUNTIME_BIN, "volume", "ls", "-q"],
+                timeout_s=15,
+                stdin_bytes=None,
+            )
+            if listed.exit_code == 0:
+                for line in listed.stdout.splitlines():
+                    v = line.strip()
+                    if v.startswith("mobius-"):
+                        all_vols.add(v)
+                        if v not in self._volume_timestamps:
+                            self._volume_timestamps[v] = self._wall_clock()
 
         removed = 0
         for vol in sorted(all_vols):
@@ -830,12 +999,8 @@ class RuntimeController:
                 continue
             last_used = self._volume_timestamps.get(vol, self._wall_clock())
             if last_used <= cutoff:
-                rm: ExecResponse = await self._runner(
-                    [DEFAULT_RUNTIME_BIN, "volume", "rm", "-f", vol],
-                    timeout_s=30,
-                    stdin_bytes=None,
-                )
-                if rm.exit_code == 0:
+                deleted = await self._delete_workspace_volume(vol)
+                if deleted or vol in self._volume_timestamps:
                     self._volume_timestamps.pop(vol, None)
                     removed += 1
                     logger.info("Pruned expired sandbox volume %s", vol)

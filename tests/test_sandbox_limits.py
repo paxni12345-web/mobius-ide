@@ -140,6 +140,8 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
     removed_volumes: list[str] = []
     removed_containers: list[str] = []
 
+    mounted_paths: set[str] = set()
+
     async def cmd_runner(
         argv: list[str],
         *,
@@ -148,6 +150,29 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
     ) -> ExecResponse:
         _ = timeout_s, stdin_bytes
         calls.append(argv)
+        if argv[0] == "mountpoint":
+            return ExecResponse(
+                exit_code=0 if argv[-1] in mounted_paths else 1,
+                stdout="",
+                stderr="",
+                timed_out=False,
+            )
+        if argv[0] == "truncate":
+            import asyncio
+
+            size = int(argv[2])
+            await asyncio.to_thread(Path(argv[3]).write_bytes, b"\x00" * min(size, 64))
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[0] == "mkfs.ext4":
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[0] == "mount":
+            mounted_paths.add(argv[-1])
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[0] == "umount":
+            mounted_paths.discard(argv[-1])
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[0] in ("chown", "chmod"):
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
         if argv[:2] == ["nerdctl", "inspect"]:
             return ExecResponse(exit_code=1, stdout="", stderr="not found", timed_out=False)
         if argv[:3] == ["nerdctl", "volume", "create"]:
@@ -178,6 +203,7 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
         tmp_path,
         sandbox_data_dir=tmp_path / "sb-state",
         workspace_quota_bytes=10 * 1024 * 1024,  # 10 MiB for fast test
+        workspace_quota_mode="loop",
         daily_egress_bytes_cap=100 * 1024 * 1024,  # 100 MiB
         cpu_limit=2.0,
         cpu_sustained_seconds=600,
@@ -195,10 +221,10 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
     tid1 = uuid4()
     tid2 = uuid4()
     await ctrl.ensure(tid1, "sandbox", user_key="user-a")
-    # Volume create requested quota option (--opt size=10m).
-    assert any(
-        c[:3] == ["nerdctl", "volume", "create"] and "size=10m" in c for c in calls
-    )
+    # Default loop mode creates sparse ext4 image and mounts with nodev,nosuid.
+    assert any(c[:3] == ["truncate", "-s", str(10 * 1024 * 1024)] for c in calls)
+    assert any(c[0] == "mkfs.ext4" for c in calls)
+    assert any(c[:3] == ["mount", "-o", "loop,nodev,nosuid"] for c in calls)
 
     # 1) Workspace disk quota enforcement.
     du_bytes = 12 * 1024 * 1024
@@ -273,13 +299,35 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
         "sandbox_data_quota_exceeded",
     }.issubset(action_set)
 
-    # 4) 30-day volume retention prunes only stale, inactive mobius-* volumes.
+    # 4) 30-day volume retention prunes only stale, inactive mobius-* volumes (loop mode).
     old_vol = f"mobius-{uuid4()}"
     fresh_vol = f"mobius-{uuid4()}"
-    vol_ls_output = f"{old_vol}\n{fresh_vol}\n"
+    vols_dir = settings.sandbox_data_dir / "volumes"
+    vols_dir.mkdir(parents=True, exist_ok=True)
+    old_img = vols_dir / f"{old_vol}.img"
+    fresh_img = vols_dir / f"{fresh_vol}.img"
+    old_img.write_bytes(b"old")
+    fresh_img.write_bytes(b"fresh")
     ctrl2._volume_timestamps[old_vol] = wall_now - (31 * 86400)
     ctrl2._volume_timestamps[fresh_vol] = wall_now - (5 * 86400)
     pruned = await ctrl2.reap_expired_volumes()
     assert pruned == 1
-    assert old_vol in removed_volumes
-    assert fresh_vol not in removed_volumes
+    assert not old_img.exists()
+    assert fresh_img.exists()
+
+    # 5) Volume quota mode uses --opt size=10m explicitly.
+    vol_settings = make_settings(
+        tmp_path,
+        sandbox_data_dir=tmp_path / "sb-vol-state",
+        workspace_quota_bytes=10 * 1024 * 1024,
+        workspace_quota_mode="volume",
+    )
+    vol_ctrl = RuntimeController(vol_settings, runner=cmd_runner)
+    vol_tid = uuid4()
+    await vol_ctrl.ensure(vol_tid, "sandbox", user_key="user-v")
+    assert any(
+        c[:3] == ["nerdctl", "volume", "create"] and "size=10m" in c for c in calls
+    )
+    vol_ls_output = f"mobius-{vol_tid}\n"
+    await vol_ctrl.destroy(vol_tid, "sandbox", remove_volume=True)
+    assert f"mobius-{vol_tid}" in removed_volumes

@@ -207,6 +207,30 @@ async def test_s3_blob_store_sigv4_and_api_integration(
         assert not artifacts_store.open_path(settings.data_dir, art).exists()
 
         app = create_app(settings, run_migrations=False)
+        from tests.conftest import FakeBrowser, FakeSandbox
+
+        sandboxes: dict[Any, FakeSandbox] = {}
+        browsers: dict[Any, FakeBrowser] = {}
+
+        def _sb_factory(tid: Any) -> FakeSandbox:
+            sb = sandboxes.setdefault(tid, FakeSandbox(tid))
+            return sb
+
+        def _br_factory(tid: Any) -> FakeBrowser:
+            br = browsers.setdefault(tid, FakeBrowser(tid))
+            return br
+
+        app.state.sandbox_factory = _sb_factory
+        app.state.browser_factory = _br_factory
+
+        screen_path = f"/mobius-test/{artifacts_store.screen_key(task.id)}"
+        await s3.put(
+            artifacts_store.screen_key(task.id),
+            b"\xff\xd8\xffSHOT",
+            content_type="image/jpeg",
+        )
+        assert screen_path in state.objects
+
         with TestClient(app) as client:
             client.cookies.set(SESSION_COOKIE, tok)
             dl = client.get(f"/v1/artifacts/{art.id}/download")
@@ -217,6 +241,10 @@ async def test_s3_blob_store_sigv4_and_api_integration(
             del_resp = client.delete("/v1/me", headers={"Origin": settings.public_url})
             assert del_resp.status_code == 200
             assert obj_path not in state.objects
+            assert screen_path not in state.objects
+            assert sandboxes[task.id].destroyed is True
+            assert sandboxes[task.id].volume_removed is True
+            assert browsers[task.id].destroyed is True
     finally:
         server.shutdown()
         server.server_close()
