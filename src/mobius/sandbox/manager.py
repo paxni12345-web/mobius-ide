@@ -647,21 +647,28 @@ class RuntimeController:
 
     async def _unmount_loop_volume(self, vol: str, *, strict: bool = False) -> None:
         mnt_path = self._loop_mount_path(vol)
-        check: ExecResponse = await self._runner(
-            ["mountpoint", "-q", str(mnt_path)],
-            timeout_s=10,
-            stdin_bytes=None,
-        )
-        if check.exit_code != 0:
-            return
-        umnt: ExecResponse = await self._runner(
-            ["umount", str(mnt_path)],
-            timeout_s=30,
-            stdin_bytes=None,
-        )
-        if umnt.exit_code != 0 and strict:
+        last_err = ""
+        for attempt in range(5):
+            check: ExecResponse = await self._runner(
+                ["mountpoint", "-q", str(mnt_path)],
+                timeout_s=10,
+                stdin_bytes=None,
+            )
+            if check.exit_code != 0:
+                return
+            umnt: ExecResponse = await self._runner(
+                ["umount", str(mnt_path)],
+                timeout_s=30,
+                stdin_bytes=None,
+            )
+            if umnt.exit_code == 0:
+                return
+            last_err = umnt.stderr.strip()
+            if attempt < 4:
+                await asyncio.sleep(0.3)
+        if strict:
             raise SandboxError(
-                f"Failed to unmount workspace volume {vol} ({mnt_path}): {umnt.stderr.strip()}"
+                f"Failed to unmount workspace volume {vol} ({mnt_path}): {last_err}"
             )
 
     async def _ensure_workspace_volume(self, vol: str) -> str:

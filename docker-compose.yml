@@ -48,6 +48,8 @@ services:
     command: ["uvicorn", "mobius.api.app:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     env_file:
       - .env
+    environment:
+      MOBIUS_DATA_DIR: ${MOBIUS_DATA_DIR:-/data}
     ports:
       - "127.0.0.1:8000:8000"
     extra_hosts:
@@ -72,6 +74,7 @@ services:
       - .env
     environment:
       MOBIUS_EGRESS_PROXY: http://proxy-internal:3128
+      MOBIUS_DATA_DIR: ${MOBIUS_DATA_DIR:-/data}
     extra_hosts:
       - "sandbox-manager:host-gateway"
     volumes:
