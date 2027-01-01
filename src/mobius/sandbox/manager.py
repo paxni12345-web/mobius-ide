@@ -187,10 +187,9 @@ def build_run_argv(
         "/tmp",  # noqa: S108
         "--env",
         "HOME=/tmp",
-        "--sysctl",
-        "net.ipv6.conf.all.disable_ipv6=1",
-        "--sysctl",
-        "net.ipv6.conf.default.disable_ipv6=1",
+        # IPv6 is enforced by host nftables (table inet mobius + table bridge mobius_icc);
+        # setting net.ipv6.conf.*.disable_ipv6=1 via OCI --sysctl causes Kata's kata-agent
+        # update_interface to fail with NetlinkError(-13) when mirroring CNI fe80:: link-local.
         "--memory",
         "2g",
         "--cpus",
@@ -885,6 +884,7 @@ class RuntimeController:
                 )
                 created: ExecResponse = await self._runner(run_argv, timeout_s=60, stdin_bytes=None)
                 if created.exit_code != 0:
+                    logger.error("Failed to create %s: %s", cname, created.stderr.strip())
                     raise SandboxError(f"Failed to create {cname}: {created.stderr.strip()}")
                 if kind == "sandbox":
                     await self._runner(

@@ -376,11 +376,30 @@ jobs:
           echo "${QUOTA_OUT}" | grep -qi "No space left on device"
           sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" rm -f /workspace/fill.bin
 
-          echo "=== LIVE IPV6 DISABLED TEST ==="
-          IPV6_ALL="$(sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" \
-            cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
-          echo "disable_ipv6=${IPV6_ALL}"
-          test "${IPV6_ALL}" = "1"
+          echo "=== LIVE IPV6 FIREWALL & ISOLATION TEST ==="
+          RULESET="$(sudo nft list ruleset)"
+          echo "${RULESET}" | grep -F "meta nfproto ipv6 drop"
+          echo "${RULESET}" | grep -F "private6"
+          echo "${RULESET}" | grep -F "meta protocol ip6 drop"
+          sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" \
+            python3 - <<'PYV6'
+          import socket, subprocess, sys
+          res = subprocess.run(["ip", "-6", "addr", "show", "scope", "global"], text=True, capture_output=True)
+          if res.returncode == 0 and res.stdout.strip():
+              print(f"UNEXPECTED_GLOBAL_IPV6:\n{res.stdout}", file=sys.stderr)
+              sys.exit(1)
+          for host, port in [("fd00:ec2::254", 80), ("2606:4700:4700::1111", 443)]:
+              try:
+                  s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                  s.settimeout(2.0)
+                  s.connect((host, port))
+                  s.close()
+                  print(f"IPV6_LEAK:{host}:{port}", file=sys.stderr)
+                  sys.exit(1)
+              except OSError as exc:
+                  print(f"IPv6 blocked to [{host}]:{port} ({exc.errno}: {exc})")
+          print("LIVE_KATA_IPV6_FIREWALL_OK")
+          PYV6
 
           echo "=== LIVE ACCOUNT DELETION CLEANUP TEST ==="
           docker compose exec -T api sh -c "mkdir -p /data/screens/${TASK_ID} && printf '\xff\xd8\xffSHOT' > /data/screens/${TASK_ID}/screen.jpg"

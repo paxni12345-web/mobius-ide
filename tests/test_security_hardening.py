@@ -603,18 +603,28 @@ async def test_item5_hard_disk_quota_never_silently_falls_back(tmp_path: Path) -
     assert not any(c[:2] == ["nerdctl", "run"] for c in calls_vol)
 
 
-async def test_item6_tree_list_search_realpath_with_real_os_symlinks_and_ipv6_sysctl(
+async def test_item6_tree_list_search_realpath_with_real_os_symlinks_and_ipv6_firewall(
     pg_pools: Any,
     tmp_path: Path,
 ) -> None:
     admin_pool, api_pool, _ = pg_pools
     settings = make_settings(tmp_path)
 
-    # Verify build_run_argv disables IPv6 on BOTH sandbox and browser containers.
+    # Verify build_run_argv omits Kata-breaking disable_ipv6 sysctl and nftables blocks IPv6.
     for kind in ("sandbox", "browser"):
         argv = build_run_argv(settings, uuid4(), kind)  # type: ignore[arg-type]
-        assert "net.ipv6.conf.all.disable_ipv6=1" in argv
-        assert "net.ipv6.conf.default.disable_ipv6=1" in argv
+        assert "net.ipv6.conf.all.disable_ipv6=1" not in argv
+        assert "net.ipv6.conf.default.disable_ipv6=1" not in argv
+    def _read_nft() -> str:
+        return (Path(__file__).resolve().parents[1] / "docker" / "nftables.conf").read_text(
+            encoding="utf-8"
+        )
+
+    nft_conf = await asyncio.to_thread(_read_nft)
+    assert "set private6" in nft_conf
+    assert "meta nfproto ipv6 ip6 daddr @private6 drop" in nft_conf
+    assert "meta nfproto ipv6 drop" in nft_conf
+    assert 'iifname "br-*" meta nfproto ipv6 drop' in nft_conf
 
     # Create a real filesystem /workspace + outside directory with real OS symlinks.
     fake_root = tmp_path / "fsroot"

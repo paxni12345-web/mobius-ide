@@ -80,7 +80,7 @@ class Sandbox:
         except httpx.HTTPError as exc:
             raise SandboxError(f"Sandbox manager unreachable: {exc}") from exc
         if resp.status_code >= 400:
-            raise SandboxError(f"Sandbox ensure failed ({resp.status_code}): {resp.text[:300]}")
+            raise SandboxError(f"Sandbox ensure failed ({resp.status_code}): {resp.text[:800]}")
 
     async def exec(
         self,
