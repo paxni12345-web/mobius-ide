@@ -100,12 +100,12 @@ sudo nerdctl network create \
   --subnet 172.31.0.0/24 \
   mobius-egress
 
-# รัน Squid egress proxy ที่ 172.31.0.2:3128 (เชื่อมทั้ง mobius-egress และ bridge ขาออก, ห้ามใส่ -p เปิดพอร์ตสาธารณะ)
+# รัน Squid egress proxy ที่ 172.31.0.2:3128 (เชื่อมทั้ง mobius-egress และ bridge ขาออกในคำสั่งเดียว — nerdctl ไม่มีคำสั่ง network connect, ห้ามใส่ -p เปิดพอร์ตสาธารณะ)
 sudo nerdctl run -d --name mobius-proxy --restart unless-stopped \
   --network mobius-egress --ip 172.31.0.2 \
+  --network bridge \
   -v /opt/mobius/docker/squid.conf:/etc/squid/squid.conf:ro \
   ubuntu/squid:6.6-24.04_beta
-sudo nerdctl network connect bridge mobius-proxy
 
 # โหลด firewall ตาม spec 23 (รวมกฎขากลับจาก proxy 172.31.0.2:3128)
 sudo modprobe nf_log_syslog || true

@@ -260,7 +260,7 @@ jobs:
           MOBIUS_MODEL_PRICES={"gpt-4o-mini": {"input_per_1k": 1, "output_per_1k": 1}}
           MOBIUS_SANDBOX_MANAGER_URL=http://sandbox-manager:8080
           MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}
-          MOBIUS_EGRESS_PROXY=http://proxy:3128
+          MOBIUS_EGRESS_PROXY=http://proxy-internal:3128
           MOBIUS_PUBLIC_URL=https://mobius.example.com
           MOBIUS_SESSION_SECRET=ci-session-secret-0123456789abcdef
           EOF

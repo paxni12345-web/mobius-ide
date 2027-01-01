@@ -33,8 +33,10 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - app_internal
-      - egress
+      app_internal:
+        aliases:
+          - proxy-internal
+      egress:
 
   api:
     image: ${MOBIUS_IMAGE:-ghcr.io/paxni12345-web/mobius-ide:latest}
@@ -76,7 +78,7 @@ services:
     env_file:
       - .env
     environment:
-      MOBIUS_EGRESS_PROXY: http://proxy:3128
+      MOBIUS_EGRESS_PROXY: http://proxy-internal:3128
     volumes:
       - ./certs:/etc/mobius/certs:ro
       - mobius_fallback_data:/data

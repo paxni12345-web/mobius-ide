@@ -1,0 +1,292 @@
+name: Kata Real Agent Tasks (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "LLM provider (auto selects Anthropic if secret exists, else OpenAI)"
+        required: true
+        type: choice
+        default: auto
+        options:
+          - auto
+          - anthropic
+          - openai
+      model:
+        description: "Optional model override (blank = claude-sonnet-4-20250514 or gpt-4o)"
+        required: false
+        type: string
+        default: ""
+      openai_base_url:
+        description: "Optional OpenAI-compatible base URL (blank = https://api.openai.com/v1)"
+        required: false
+        type: string
+        default: ""
+      task1_goal:
+        description: "Optional override prompt for Task 1 (web search/fetch + summary with URLs)"
+        required: false
+        type: string
+        default: ""
+      task2_goal:
+        description: "Optional override prompt for Task 2 (5-slide PPTX deck)"
+        required: false
+        type: string
+        default: ""
+      task3_goal:
+        description: "Optional override prompt for Task 3 (pip install + data analysis XLSX)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: mobius-kata-real-tasks-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  kata-real-tasks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NERDCTL_VERSION: "2.0.3"
+      KATA_VERSION: "3.15.0"
+      MOBIUS_RUN_PROVIDER: ${{ inputs.provider }}
+      MOBIUS_RUN_MODEL: ${{ inputs.model }}
+      MOBIUS_RUN_OPENAI_BASE_URL: ${{ inputs.openai_base_url || vars.MOBIUS_OPENAI_BASE_URL || 'https://api.openai.com/v1' }}
+      ANTHROPIC_API_KEY: ${{ secrets.MOBIUS_ANTHROPIC_API_KEY || secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.MOBIUS_OPENAI_API_KEY || secrets.OPENAI_API_KEY }}
+      BRAVE_API_KEY: ${{ secrets.MOBIUS_BRAVE_API_KEY || secrets.BRAVE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate ephemeral tokens, mask secrets, and write .env (never prints keys)
+        run: |
+          set -euo pipefail
+          for val in "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY" "$BRAVE_API_KEY"; do
+            if [ -n "$val" ]; then
+              echo "::add-mask::${val}"
+            fi
+          done
+
+          MOBIUS_SANDBOX_TOKEN="$(openssl rand -hex 24)"
+          MOBIUS_SESSION_SECRET="$(openssl rand -hex 24)"
+          RAW_SESSION_TOKEN="$(openssl rand -hex 24)"
+          echo "::add-mask::${MOBIUS_SANDBOX_TOKEN}"
+          echo "::add-mask::${MOBIUS_SESSION_SECRET}"
+          echo "::add-mask::${RAW_SESSION_TOKEN}"
+
+          {
+            echo "MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}"
+            echo "MOBIUS_SESSION_SECRET=${MOBIUS_SESSION_SECRET}"
+            echo "RAW_SESSION_TOKEN=${RAW_SESSION_TOKEN}"
+          } >> "$GITHUB_ENV"
+
+          MOBIUS_SANDBOX_TOKEN="$MOBIUS_SANDBOX_TOKEN" \
+          MOBIUS_SESSION_SECRET="$MOBIUS_SESSION_SECRET" \
+          python3 scripts/run_kata_real_tasks.py write-env --output .env --github-env "$GITHUB_ENV"
+
+      - name: Check /dev/kvm, CPU virtualization, and systemd
+        run: |
+          set -euo pipefail
+          HOST_KERNEL="$(uname -r)"
+          echo "HOST_KERNEL=${HOST_KERNEL}" >> "$GITHUB_ENV"
+          uname -a
+          ls -la /dev/kvm
+          grep -m2 -E 'vmx|svm' /proc/cpuinfo || true
+          systemctl is-system-running || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpu-checker nftables jq curl ca-certificates xz-utils python3-venv
+          sudo kvm-ok
+
+      - name: Install nerdctl, CNI plugins, and Kata Containers
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nerdctl-dl
+          curl -fsSL "https://github.com/containerd/nerdctl/releases/download/v${NERDCTL_VERSION}/nerdctl-full-${NERDCTL_VERSION}-linux-amd64.tar.gz" \
+            -o /tmp/nerdctl-dl/nerdctl-full.tar.gz
+          tar -C /tmp/nerdctl-dl -xzf /tmp/nerdctl-dl/nerdctl-full.tar.gz bin/nerdctl libexec/cni
+          sudo install -m 0755 /tmp/nerdctl-dl/bin/nerdctl /usr/local/bin/nerdctl
+          sudo mkdir -p /opt/cni/bin
+          sudo cp -a /tmp/nerdctl-dl/libexec/cni/. /opt/cni/bin/
+          rm -rf /tmp/nerdctl-dl
+          sudo nerdctl --address /run/containerd/containerd.sock version
+
+          curl -fsSL "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VERSION}/kata-static-${KATA_VERSION}-amd64.tar.xz" \
+            -o /tmp/kata-static.tar.xz
+          sudo tar -C / -xJf /tmp/kata-static.tar.xz
+          rm -f /tmp/kata-static.tar.xz
+          sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+          sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/bin/containerd-shim-kata-v2
+          sudo ln -sf /opt/kata/bin/kata-runtime /usr/local/bin/kata-runtime
+          sudo modprobe vhost_vsock || true
+          sudo modprobe vhost_net || true
+          sudo /opt/kata/bin/kata-runtime --version
+          sudo systemctl restart containerd
+          sudo systemctl is-active containerd
+
+      - name: Build mobius-sandbox:1, load into containerd, and verify Kata VM boot
+        run: |
+          set -euo pipefail
+          docker build -f docker/sandbox.Dockerfile -t mobius-sandbox:1 .
+          docker save mobius-sandbox:1 | sudo nerdctl --address /run/containerd/containerd.sock load
+          KATA_KERNEL="$(sudo nerdctl --address /run/containerd/containerd.sock run --rm --runtime io.containerd.kata.v2 --network none mobius-sandbox:1 uname -r)"
+          echo "HOST_KERNEL=${HOST_KERNEL}"
+          echo "KATA_KERNEL=${KATA_KERNEL}"
+          test -n "${KATA_KERNEL}"
+          test "${KATA_KERNEL}" != "${HOST_KERNEL}"
+
+      - name: Configure mobius-box CNI network and nftables firewall
+        run: |
+          set -euo pipefail
+          sudo nerdctl --address /run/containerd/containerd.sock network create \
+            --driver bridge \
+            --subnet 172.30.0.0/24 \
+            mobius-box
+          sudo modprobe nf_log_syslog || true
+          sudo nft -f docker/nftables.conf
+          sudo nft -f - <<'NFT'
+          table bridge mobius_icc {
+            chain forward {
+              type filter hook forward priority 0; policy accept;
+              ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+            }
+          }
+          NFT
+
+      - name: Install and start mobius-sandbox-manager.service on host via systemd
+        run: |
+          set -euo pipefail
+          GW_IP="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
+          echo "GW_IP=${GW_IP}" >> "$GITHUB_ENV"
+
+          sudo rm -rf /opt/mobius
+          sudo cp -a "$GITHUB_WORKSPACE" /opt/mobius
+          sudo rm -f /opt/mobius/.env
+          sudo python3 -m venv /opt/mobius/.venv
+          sudo /opt/mobius/.venv/bin/pip install --no-cache-dir /opt/mobius python-pptx openpyxl
+
+          sudo mkdir -p /etc/mobius /var/lib/mobius
+          sudo tee /etc/mobius/sandbox.env >/dev/null <<EOF
+          MOBIUS_SANDBOX_BIND_HOST=${GW_IP}
+          MOBIUS_SANDBOX_BIND_PORT=8080
+          MOBIUS_DATABASE_URL=unused://
+          MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}
+          MOBIUS_SANDBOX_IMAGE=mobius-sandbox:1
+          MOBIUS_BROWSER_IMAGE=mobius-browser:1
+          MOBIUS_SANDBOX_NETWORK=mobius-box
+          MOBIUS_BROWSER_NETWORK=mobius-egress
+          MOBIUS_KATA_RUNTIME=io.containerd.kata.v2
+          MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
+          MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
+          MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
+          MOBIUS_INTERNAL_CHECK_HOST=172.30.0.1
+          MOBIUS_METADATA_CHECK_IP=169.254.169.254
+          EOF
+          sudo chmod 600 /etc/mobius/sandbox.env
+
+          sudo cp /opt/mobius/deploy/mobius-sandbox-manager.service /etc/systemd/system/mobius-sandbox-manager.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now mobius-sandbox-manager
+
+          for i in $(seq 1 90); do
+            if curl -fsS "http://${GW_IP}:8080/healthz"; then
+              echo ""
+              echo "mobius-sandbox-manager is healthy (kata_preflight + network_preflight PASSED)"
+              break
+            fi
+            state="$(systemctl is-active mobius-sandbox-manager || true)"
+            if [ "$state" = "failed" ]; then
+              echo "mobius-sandbox-manager entered failed state" >&2
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "http://${GW_IP}:8080/healthz"
+          echo ""
+
+      - name: Start docker compose stack and run network pre-flights
+        run: |
+          set -euo pipefail
+          docker compose up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/healthz; then
+              echo ""
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8000/healthz
+          echo ""
+          docker compose ps
+
+          # Pre-flight: worker web_fetch reaches https://example.com via proxy-internal:3128
+          docker compose exec -T worker python3 -c "import asyncio; from mobius.web.fetch import fetch; u, t = asyncio.run(fetch('https://example.com', 'http://proxy-internal:3128')); print('WORKER_PROXY_OK', u, len(t)); assert len(t) > 20"
+
+          # Pre-flight: real Kata microVM on mobius-box reaches PyPI for pip install
+          sudo nerdctl --address /run/containerd/containerd.sock run --rm \
+            --runtime io.containerd.kata.v2 \
+            --network mobius-box \
+            --dns 1.1.1.1 --dns 8.8.8.8 \
+            mobius-sandbox:1 \
+            python3 -c "import urllib.request; r = urllib.request.urlopen('https://pypi.org/simple/', timeout=20); print('KATA_PYPI_OK', r.status)"
+
+          # Seed CI user with 1,000,000 credits and hashed session cookie
+          TOKEN_HASH="$(printf '%s' "$RAW_SESSION_TOKEN" | sha256sum | awk '{print $1}')"
+          USER_ID="00000000-0000-0000-0000-000000000099"
+          docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d mobius <<SQL
+          INSERT INTO users (id, google_sub, email, role, disabled)
+          VALUES ('${USER_ID}', 'ci-real-tasks-sub', 'ci-real-tasks@mobius.local', 'user', false)
+          ON CONFLICT (id) DO NOTHING;
+          INSERT INTO balances (user_id, credits)
+          VALUES ('${USER_ID}', 1000000)
+          ON CONFLICT (user_id) DO UPDATE SET credits = 1000000;
+          INSERT INTO sessions (token_hash, user_id, expires_at)
+          VALUES ('${TOKEN_HASH}', '${USER_ID}', now() + interval '1 day')
+          ON CONFLICT (token_hash) DO NOTHING;
+          SQL
+
+      - name: Run 3 real agent tasks in Kata Containers and report tokens
+        env:
+          TASK1_GOAL: ${{ inputs.task1_goal }}
+          TASK2_GOAL: ${{ inputs.task2_goal }}
+          TASK3_GOAL: ${{ inputs.task3_goal }}
+        run: |
+          set -euo pipefail
+          /opt/mobius/.venv/bin/python3 scripts/run_kata_real_tasks.py run-tasks \
+            --api-url http://127.0.0.1:8000 \
+            --public-url https://mobius.example.com \
+            --output-dir outputs \
+            --host-kernel "${HOST_KERNEL}" \
+            --task1-goal "${TASK1_GOAL}" \
+            --task2-goal "${TASK2_GOAL}" \
+            --task3-goal "${TASK3_GOAL}" \
+            --timeout-s 600
+
+      - name: Upload deliverables and token report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobius-kata-real-tasks-${{ github.run_number }}
+          path: outputs
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Scrubbed diagnostics and cleanup
+        if: always()
+        run: |
+          echo "=== SYSTEMD JOURNAL (SCRUBBED) ==="
+          sudo journalctl -u mobius-sandbox-manager --no-pager \
+            | python3 scripts/run_kata_real_tasks.py scrub-stdin || true
+          echo "=== COMPOSE LOGS (SCRUBBED) ==="
+          docker compose logs --no-color api worker \
+            | python3 scripts/run_kata_real_tasks.py scrub-stdin || true
+          echo "=== NERDCTL PS -A ==="
+          sudo nerdctl --address /run/containerd/containerd.sock ps -a || true
+          echo "=== TEARDOWN ==="
+          docker compose down -v || true
+          rm -f .env
+          sudo rm -f /etc/mobius/sandbox.env
+          sudo systemctl stop mobius-sandbox-manager || true

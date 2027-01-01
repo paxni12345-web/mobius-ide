@@ -36,8 +36,10 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - internal
-      - egress
+      internal:
+        aliases:
+          - proxy-internal
+      egress:
 
   api:
     build:
@@ -69,7 +71,7 @@ services:
     env_file:
       - .env
     environment:
-      MOBIUS_EGRESS_PROXY: http://proxy:3128
+      MOBIUS_EGRESS_PROXY: http://proxy-internal:3128
     extra_hosts:
       - "sandbox-manager:host-gateway"
     volumes:

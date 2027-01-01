@@ -18,7 +18,10 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"rk_(?:live|test)_[A-Za-z0-9]{12,}"),
     re.compile(r"sk_(?:live|test)_[A-Za-z0-9]{12,}"),
     re.compile(r"whsec_[A-Za-z0-9]{12,}"),
+    re.compile(r"BSA[A-Za-z0-9_-]{16,}"),
     re.compile(r"(?i)(authorization:\s*bearer\s+)[^\s\"']+"),
+    re.compile(r"(?i)(x-api-key\s*[:=]\s*[\"']?)[^\s\"',}]+"),
+    re.compile(r"(?i)(x-subscription-token\s*[:=]\s*[\"']?)[^\s\"',}]+"),
 )
 
 _configured_secrets: list[str] = []
@@ -39,8 +42,8 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     for secret in (*_configured_secrets, *extra_secrets):
         if len(secret) >= 6 and secret in result:
             result = result.replace(secret, "[REDACTED]")
-    for idx, pattern in enumerate(_SECRET_PATTERNS):
-        if idx == len(_SECRET_PATTERNS) - 1:
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups:
             result = pattern.sub(r"\1[REDACTED]", result)
         else:
             result = pattern.sub("[REDACTED]", result)
