@@ -88,11 +88,10 @@ sudo chmod 600 sandbox-ca.key sandbox-server.key
 ## 4. สร้างเครือข่ายแยก `mobius-box` / `mobius-egress` และ Firewall (`nftables`)
 
 ```bash
-# Network สำหรับ sandbox (ปิด ICC และ IPv6)
+# Network สำหรับ sandbox (nerdctl ไม่รองรับ com.docker.network.bridge.enable_icc — บล็อก ICC ด้วย nftables table bridge ด้านล่าง)
 sudo nerdctl network create \
   --driver bridge \
   --subnet 172.30.0.0/24 \
-  --opt com.docker.network.bridge.enable_icc=false \
   mobius-box
 
 # Network สำหรับ browser (internal + ส่งออกผ่าน Squid เท่านั้น)
@@ -109,7 +108,18 @@ sudo nerdctl run -d --name mobius-proxy --restart unless-stopped \
 sudo nerdctl network connect bridge mobius-proxy
 
 # โหลด firewall ตาม spec 23 (รวมกฎขากลับจาก proxy 172.31.0.2:3128)
+sudo modprobe nf_log_syslog || true
 sudo nft -f /opt/mobius/docker/nftables.conf
+
+# บล็อก sandbox-to-sandbox L2 ICC บน bridge (แทน --opt enable_icc=false ของ Docker)
+sudo nft -f - <<'NFT'
+table bridge mobius_icc {
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+  }
+}
+NFT
 sudo systemctl enable nftables
 
 # จำกัดพอร์ต 8080 ของ sandbox-manager ให้เข้าได้เฉพาะจาก App Server (เช่น 10.10.0.10)

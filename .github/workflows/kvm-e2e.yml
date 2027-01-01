@@ -77,9 +77,17 @@ jobs:
           sudo nerdctl --address /run/containerd/containerd.sock network create \
             --driver bridge \
             --subnet 172.30.0.0/24 \
-            --opt com.docker.network.bridge.enable_icc=false \
             mobius-box
+          sudo modprobe nf_log_syslog || true
           sudo nft -f docker/nftables.conf
+          sudo nft -f - <<'NFT'
+          table bridge mobius_icc {
+            chain forward {
+              type filter hook forward priority 0; policy accept;
+              ip saddr 172.30.0.0/24 ip daddr 172.30.0.0/24 drop
+            }
+          }
+          NFT
           sudo nft list ruleset
 
       - name: Install and start mobius-sandbox-manager.service on host via systemd
@@ -91,7 +99,8 @@ jobs:
 
           sudo rm -rf /opt/mobius
           sudo cp -a "$GITHUB_WORKSPACE" /opt/mobius
-          sudo python3.12 -m venv /opt/mobius/.venv
+          python3 --version
+          sudo python3 -m venv /opt/mobius/.venv
           sudo /opt/mobius/.venv/bin/pip install --no-cache-dir /opt/mobius
 
           sudo mkdir -p /etc/mobius /var/lib/mobius
