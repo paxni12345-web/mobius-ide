@@ -36,9 +36,8 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      internal:
-        ipv4_address: 172.29.0.2
-      egress:
+      - internal
+      - egress
 
   api:
     build:

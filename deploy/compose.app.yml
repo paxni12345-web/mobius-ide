@@ -33,9 +33,8 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      app_internal:
-        ipv4_address: 172.29.0.2
-      egress:
+      - app_internal
+      - egress
 
   api:
     image: ${MOBIUS_IMAGE:-ghcr.io/paxni12345-web/mobius-ide:latest}
