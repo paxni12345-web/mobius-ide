@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Möbius IDE</string>
+    <string name="title_activity_main">Möbius IDE</string>
+    <string name="package_name">ide.mobius.app</string>
+    <string name="custom_url_scheme">ide.mobius.app</string>
+</resources>

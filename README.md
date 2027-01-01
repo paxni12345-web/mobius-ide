@@ -48,5 +48,43 @@ cd ..
 - Separate non-owner `mobius_api` (`NOBYPASSRLS`) and `mobius_worker` (`BYPASSRLS`) PostgreSQL roles provisioned via `mobius.store.db.setup_roles`.
 - HTTPS, Google OIDC credentials, Stripe Checkout + webhook signing secret, separate `MOBIUS_ARTIFACT_ORIGIN` domain, secret manager, daily backups with restore drills, monitoring/alerts, and legal/PDPA review before external beta.
 
+## Desktop App (`desktop/` — Electron)
+Wraps the built IDE (`web/dist`) in a secure Electron window backed by an embedded loopback HTTP/SSE proxy (`127.0.0.1:<ephemeral>`).
+- Rewrites `Origin` headers to match the upstream Möbius server so backend CSRF checks succeed seamlessly.
+- Strips `Domain`/`Secure` on loopback `Set-Cookie` headers and streams SSE without buffering.
+- Includes Server Settings (`Ctrl+,` or topbar ⚙️ **Server**), native menus, persistent window bounds, and external link handling.
+
+```bash
+cd web && npm install && npm run build
+cd ../desktop && npm install && npm run build && npm test
+npm start          # Launch desktop app in dev
+npm run pack:linux # Build .AppImage / .deb (also pack:win, pack:mac)
+```
+
+## Android App (`android/` — Capacitor + Gradle)
+Wraps the responsive IDE (`web/dist`) as a native Android app (`ide.mobius.app`, `compileSdk 36`, `minSdk 24`).
+- Adds Android safe-area padding (`viewport-fit=cover`), dark `StatusBar`, hardware back button navigation (`@capacitor/app`), `adjustResize` keyboard handling, `mobius://auth/callback` deep-link intent filter, and WebView cookie persistence (`CookieManager`).
+- Configure the Möbius server URL right inside the app (e.g. `http://10.0.2.2:8000` for Android Emulator or `https://mobius.example.com` for production).
+
+For cross-origin Android clients connecting to a remote HTTPS backend, set:
+```env
+MOBIUS_ALLOWED_ORIGINS=["https://localhost","capacitor://localhost"]
+MOBIUS_COOKIE_SECURE=true
+MOBIUS_COOKIE_SAMESITE=none
+```
+
+```bash
+cd web && npm install && npm run build && npx cap sync android
+cd ../android && ./gradlew assembleDebug
+# Output: android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Automated CI Builds (`.github/workflows/build-apps.yml`)
+Every push to `main` runs:
+- `backend-checks` (`ruff`, `mypy`)
+- `web` (`tsc --noEmit`, `vite build`, unit tests)
+- `desktop` matrix builds on Linux (`.AppImage`/`.deb`), Windows (`.exe`), and macOS (`.dmg`)
+- `android` debug APK build (`app-debug.apk`)
+
 ## Note on Test Environment
 Tests run against real PostgreSQL 16 with real `mobius_api` (`NOBYPASSRLS`) and `mobius_worker` roles; only the LLM provider is faked via `ScriptedProvider` (per spec `10`). On hosts without `/dev/kvm`, Kata preflight and command construction are verified via unit tests and must also pass live preflight on the KVM production sandbox host before startup.

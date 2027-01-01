@@ -1,5 +1,6 @@
 // Cookie-authenticated API client + fetch-stream SSE reader (specs 15, 18, 19, 21).
 // No API key is stored in browser storage; authentication uses HttpOnly cookies via Google OIDC.
+import { apiUrl, getServerUrl } from "./platform.ts";
 
 export type TaskStatus =
   | "QUEUED"
@@ -85,7 +86,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(path, {
+  const resp = await fetch(apiUrl(path), {
     ...init,
     headers,
     credentials: "include",
@@ -173,6 +174,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pack }),
     }),
+  checkHealth: async (baseUrl?: string): Promise<{ ok: boolean; status?: number; error?: string }> => {
+    const clean = (baseUrl ?? getServerUrl()).replace(/\/+$/, "");
+    const target = clean ? `${clean}/healthz` : apiUrl("/healthz");
+    try {
+      const resp = await fetch(target, { credentials: "include" });
+      return { ok: resp.ok, status: resp.status };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+    }
+  },
 };
 
 export function streamTaskEvents(
@@ -191,7 +202,7 @@ export function streamTaskEvents(
       controller = new AbortController();
       onStatus(lastSeq === initialAfter ? "connecting" : "reconnecting");
       try {
-        const resp = await fetch(`/v1/tasks/${taskId}/events?after=${lastSeq}`, {
+        const resp = await fetch(apiUrl(`/v1/tasks/${taskId}/events?after=${lastSeq}`), {
           credentials: "include",
           headers: {
             Accept: "text/event-stream",

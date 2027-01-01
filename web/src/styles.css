@@ -88,11 +88,11 @@ textarea:focus {
 }
 
 .topbar {
-  height: 44px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: env(safe-area-inset-top, 0px) 12px 0;
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
   gap: 10px;
@@ -342,11 +342,11 @@ textarea:focus {
 }
 
 .statusbar {
-  height: 24px;
+  min-height: 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 10px;
+  padding: 0 10px env(safe-area-inset-bottom, 0px);
   background: var(--bg-elev);
   border-top: 1px solid var(--border);
   font-size: 11px;
@@ -408,7 +408,8 @@ textarea:focus {
     display: flex;
     border-top: 1px solid var(--border);
     background: var(--bg-elev);
-    height: 44px;
+    min-height: 44px;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .mobile-tabs button {
     flex: 1;

@@ -1,5 +1,6 @@
 import ReactMarkdown from "react-markdown";
 import type { Artifact } from "../api";
+import { apiUrl } from "../platform";
 
 interface Props {
   artifact?: Artifact;
@@ -33,7 +34,7 @@ export function DocumentPreview({ artifact, markdownContent, htmlContent }: Prop
     return <div style={{ padding: 16, color: "var(--muted)" }}>ไม่มีเอกสารให้แสดง</div>;
   }
 
-  const downloadUrl = `/v1/artifacts/${artifact.id}/download`;
+  const downloadUrl = apiUrl(`/v1/artifacts/${artifact.id}/download`);
   if (artifact.mime === "application/pdf" || artifact.name.toLowerCase().endsWith(".pdf")) {
     return (
       <iframe

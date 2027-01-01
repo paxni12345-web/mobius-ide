@@ -54,10 +54,12 @@ class Settings(BaseSettings):
     # Round C: multi-user auth (Google OIDC; MOBIUS_API_KEY removed per spec 18)
     public_url: str = "http://127.0.0.1:8000"
     artifact_origin: str = ""
+    allowed_origins: list[str] = Field(default_factory=list)
     google_client_id: str = ""
     google_client_secret: SecretStr = SecretStr("")
     session_secret: SecretStr = SecretStr("")
     cookie_secure: bool = True
+    cookie_samesite: Literal["lax", "none"] = "lax"
 
     # Round C: Stripe billing & credits (spec 19)
     stripe_secret_key: SecretStr = SecretStr("")

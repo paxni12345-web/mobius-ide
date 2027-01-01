@@ -36,14 +36,17 @@ def _origin_of(url: str) -> str:
 
 
 def check_origin(request: Request, settings: Settings) -> None:
-    """Enforce Origin == public_url on non-GET/HEAD/OPTIONS requests (spec 18)."""
+    """Enforce Origin == public_url (or allowed_origins) on non-GET/HEAD/OPTIONS requests."""
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     if request.url.path == "/webhooks/stripe":
         return
     origin = request.headers.get("origin")
-    expected = _origin_of(settings.public_url)
-    if not origin or _origin_of(origin) != expected:
+    allowed = {_origin_of(settings.public_url)}
+    for extra in settings.allowed_origins:
+        if extra.strip():
+            allowed.add(_origin_of(extra))
+    if not origin or _origin_of(origin) not in allowed:
         raise HTTPException(status_code=403, detail="Origin mismatch")
 
 
@@ -218,7 +221,7 @@ async def callback(
         max_age=SESSION_MAX_AGE,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite="lax",
+        samesite=settings.cookie_samesite,
     )
     return resp
 

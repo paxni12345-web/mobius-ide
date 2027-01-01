@@ -1,4 +1,5 @@
 import type { Artifact } from "../api";
+import { apiUrl } from "../platform";
 
 interface Props {
   artifact: Artifact;
@@ -11,7 +12,7 @@ export function SheetPreview({ artifact }: Props) {
       <p style={{ color: "var(--muted)" }}>
         ไฟล์ตาราง Excel (.xlsx) · {(artifact.size / 1024).toFixed(1)} KB
       </p>
-      <a href={`/v1/artifacts/${artifact.id}/download`} download={artifact.name}>
+      <a href={apiUrl(`/v1/artifacts/${artifact.id}/download`)} download={artifact.name}>
         <button type="button" className="primary">
           ดาวน์โหลด XLSX
         </button>

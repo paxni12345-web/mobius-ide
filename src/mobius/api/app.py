@@ -9,10 +9,11 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from mobius.api.auth import check_origin
+from mobius.api.auth import _origin_of, check_origin
 from mobius.api.auth import router as auth_router
 from mobius.api.limits import RateLimiter
 from mobius.api.notifier import Notifier
@@ -100,6 +101,22 @@ def create_app(
             ),
         )
         return resp
+
+    if settings.allowed_origins:
+        origins = sorted(
+            {
+                _origin_of(settings.public_url),
+                *(_origin_of(o) for o in settings.allowed_origins if o.strip()),
+            }
+        )
+        # Registered after @app.middleware("http") so CORS wraps security_middleware and OPTIONS.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     app.include_router(auth_router)
     app.include_router(api_router)

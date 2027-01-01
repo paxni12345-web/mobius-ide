@@ -1,0 +1,29 @@
+appId: ide.mobius.desktop
+productName: Möbius IDE
+artifactName: "mobius-ide-${version}-${os}-${arch}.${ext}"
+directories:
+  output: release
+  buildResources: assets
+files:
+  - dist/**/*
+  - assets/**/*
+  - package.json
+extraResources:
+  - from: ../web/dist
+    to: web-dist
+linux:
+  executableName: mobius-ide
+  icon: assets/icon.png
+  category: Development
+  target:
+    - AppImage
+    - deb
+win:
+  icon: assets/icon.png
+  target:
+    - nsis
+mac:
+  icon: assets/icon.png
+  category: public.app-category.developer-tools
+  target:
+    - dmg

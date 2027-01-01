@@ -10,6 +10,13 @@ import { MemoriesTab } from "./MemoriesTab";
 import { Agents } from "./panels/Agents";
 import { Plan } from "./panels/Plan";
 import { Terminal } from "./panels/Terminal";
+import {
+  apiUrl,
+  detectPlatform,
+  getServerUrl,
+  normalizeServerUrl,
+  setServerUrl,
+} from "./platform";
 import { StatusBar } from "./StatusBar";
 import { TaskList } from "./TaskList";
 import { useTask } from "./useTask";
@@ -20,6 +27,7 @@ type MobilePane = "sidebar" | "editor" | "panel" | "chat";
 const DEFAULT_BROWSER_TAB: EditorTab = { id: "browser", kind: "browser", title: "Browser สด" };
 
 export function App() {
+  const platform = detectPlatform();
   const [me, setMe] = useState<MeResponse | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -36,30 +44,90 @@ export function App() {
   const [takeover, setTakeover] = useState(false);
   const [credits, setCredits] = useState(0);
 
+  // Server connection settings (used by Desktop & Android apps, optional on Web)
+  const [serverModal, setServerModal] = useState(false);
+  const [loginServerOpen, setLoginServerOpen] = useState(platform !== "web");
+  const [activeServerUrl, setActiveServerUrl] = useState(() => getServerUrl());
+  const [serverInput, setServerInput] = useState(() => getServerUrl());
+  const [serverStatus, setServerStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [serverBusy, setServerBusy] = useState(false);
+
   const { state, connection } = useTask(selectedTask?.id ?? null, selectedTask?.status ?? "QUEUED");
 
+  async function loadAuthAndTasks() {
+    setAuthChecked(false);
+    try {
+      const profile = await api.getMe();
+      setMe(profile);
+      setCredits(profile.credits);
+      const list = await api.listTasks();
+      setTasks(list);
+      if (list.length > 0) {
+        setSelectedTask(list[0]);
+        setTakeover(list[0].takeover);
+      } else {
+        setSelectedTask(null);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setMe(null);
+      } else {
+        setMe(null);
+      }
+    } finally {
+      setAuthChecked(true);
+    }
+  }
+
   useEffect(() => {
-    api
-      .getMe()
-      .then((profile) => {
-        setMe(profile);
-        setCredits(profile.credits);
-        return api.listTasks();
-      })
-      .then((list) => {
-        setTasks(list);
-        if (list.length > 0) {
-          setSelectedTask(list[0]);
-          setTakeover(list[0].takeover);
-        }
-      })
-      .catch((err) => {
-        if (err instanceof ApiError && err.status === 401) {
-          setMe(null);
-        }
-      })
-      .finally(() => setAuthChecked(true));
+    if (platform === "electron" && window.mobiusDesktop) {
+      void window.mobiusDesktop.getConfig().then((cfg) => {
+        setActiveServerUrl(cfg.serverUrl);
+        setServerInput(cfg.serverUrl);
+      });
+      const unsub = window.mobiusDesktop.onOpenServerSettings?.(() => {
+        setServerModal(true);
+      });
+      void loadAuthAndTasks();
+      return () => unsub?.();
+    }
+    void loadAuthAndTasks();
+    return undefined;
   }, []);
+
+  // Native Android status bar & hardware back button integration (Capacitor)
+  useEffect(() => {
+    if (platform !== "android") return;
+    let removeBack: (() => void) | undefined;
+
+    void import("@capacitor/status-bar")
+      .then(({ StatusBar, Style }) => {
+        void StatusBar.setStyle({ style: Style.Dark });
+        void StatusBar.setBackgroundColor({ color: "#161922" });
+      })
+      .catch(() => undefined);
+
+    void import("@capacitor/app")
+      .then(({ App: CapApp }) =>
+        CapApp.addListener("backButton", () => {
+          if (serverModal) {
+            setServerModal(false);
+          } else if (quickOpen) {
+            setQuickOpen(false);
+          } else if (mobilePane !== "chat") {
+            setMobilePane("chat");
+          } else {
+            void CapApp.minimizeApp();
+          }
+        })
+      )
+      .then((handle) => {
+        removeBack = () => void handle.remove();
+      })
+      .catch(() => undefined);
+
+    return () => removeBack?.();
+  }, [platform, serverModal, quickOpen, mobilePane]);
 
   useEffect(() => {
     if (!selectedTask) {
@@ -86,6 +154,48 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  async function saveServerConfig() {
+    setServerBusy(true);
+    setServerStatus(null);
+    try {
+      const normalized = serverInput.trim() ? normalizeServerUrl(serverInput) : "";
+      if (platform === "electron" && window.mobiusDesktop) {
+        if (!normalized) {
+          throw new Error("กรุณาระบุ URL ของเซิร์ฟเวอร์ Möbius");
+        }
+        const health = await window.mobiusDesktop.checkHealth(normalized);
+        if (!health.ok) {
+          throw new Error(
+            `เชื่อมต่อไม่ได้${health.status ? ` (HTTP ${health.status})` : health.error ? `: ${health.error}` : ""}`
+          );
+        }
+        const res = await window.mobiusDesktop.setServerUrl(normalized);
+        setActiveServerUrl(res.serverUrl);
+        setServerInput(res.serverUrl);
+        setServerStatus({ ok: true, text: `เชื่อมต่อสำเร็จ: ${res.serverUrl}` });
+      } else {
+        const health = await api.checkHealth(normalized);
+        if (!health.ok) {
+          throw new Error(
+            `เชื่อมต่อไม่ได้${health.status ? ` (HTTP ${health.status})` : health.error ? `: ${health.error}` : ""}`
+          );
+        }
+        const saved = setServerUrl(normalized);
+        setActiveServerUrl(saved);
+        setServerInput(saved);
+        setServerStatus({ ok: true, text: `เชื่อมต่อสำเร็จ: ${saved || window.location.origin}` });
+      }
+      await loadAuthAndTasks();
+    } catch (err) {
+      setServerStatus({
+        ok: false,
+        text: err instanceof Error ? err.message : "เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ",
+      });
+    } finally {
+      setServerBusy(false);
+    }
+  }
+
   async function handleCreateTask(goal: string) {
     const task = await api.createTask(goal);
     setTasks((prev) => [task, ...prev]);
@@ -96,7 +206,11 @@ export function App() {
 
   function openCodeFile(path: string) {
     const id = `file:${path}`;
-    setTabs((prev) => (prev.some((t) => t.id === id) ? prev : [...prev, { id, kind: "code", title: path.split("/").pop() || path, path }]));
+    setTabs((prev) =>
+      prev.some((t) => t.id === id)
+        ? prev
+        : [...prev, { id, kind: "code", title: path.split("/").pop() || path, path }]
+    );
     setActiveTabId(id);
     setMobilePane("editor");
   }
@@ -104,7 +218,9 @@ export function App() {
   function openArtifact(artifact: Artifact) {
     const id = `art:${artifact.id}`;
     setTabs((prev) =>
-      prev.some((t) => t.id === id) ? prev : [...prev, { id, kind: "artifact", title: artifact.name, artifact }]
+      prev.some((t) => t.id === id)
+        ? prev
+        : [...prev, { id, kind: "artifact", title: artifact.name, artifact }]
     );
     setActiveTabId(id);
     setMobilePane("editor");
@@ -115,6 +231,46 @@ export function App() {
     if (activeTabId === id) setActiveTabId("browser");
   }
 
+  const platformLabel =
+    platform === "electron" ? "Desktop" : platform === "android" ? "Android" : "Web";
+
+  const serverForm = (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, textAlign: "left" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <span style={{ fontSize: 12, color: "var(--muted)" }}>โหมดแอป</span>
+        <span className="badge">{platformLabel}</span>
+      </div>
+      <label style={{ fontSize: 12, color: "var(--muted)" }}>
+        URL เซิร์ฟเวอร์ Möbius.ide
+        <input
+          type="url"
+          placeholder={
+            platform === "android" ? "https://mobius.example.com หรือ http://10.0.2.2:8000" : "http://127.0.0.1:8000"
+          }
+          value={serverInput}
+          onChange={(e) => setServerInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void saveServerConfig();
+          }}
+          style={{ width: "100%", marginTop: 4 }}
+        />
+      </label>
+      {activeServerUrl && (
+        <div style={{ fontSize: 11, color: "var(--muted)" }}>ใช้งานอยู่: {activeServerUrl}</div>
+      )}
+      {serverStatus && (
+        <div style={{ fontSize: 12, color: serverStatus.ok ? "var(--ok)" : "var(--err)" }}>
+          {serverStatus.text}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button type="button" className="primary" disabled={serverBusy} onClick={() => void saveServerConfig()}>
+          {serverBusy ? "กำลังทดสอบ..." : "ทดสอบและบันทึก"}
+        </button>
+      </div>
+    </div>
+  );
+
   if (!authChecked) {
     return <div className="auth-screen">กำลังโหลด...</div>;
   }
@@ -124,17 +280,40 @@ export function App() {
     return (
       <div className="auth-screen">
         <div className="auth-card">
+          <div style={{ marginBottom: 8 }}>
+            <span className="badge">{platformLabel}</span>
+          </div>
           <h1 style={{ margin: "0 0 8px", fontSize: 26 }}>
             Möbius<span style={{ color: "var(--accent)" }}>.ide</span>
           </h1>
-          <p style={{ color: "var(--muted)", margin: "0 0 24px", lineHeight: 1.5 }}>
+          <p style={{ color: "var(--muted)", margin: "0 0 20px", lineHeight: 1.5 }}>
             General AI Agent IDE — วางแผน ค้นเว็บ ใช้เบราว์เซอร์ แตก agent ย่อย และส่งมอบไฟล์สด
           </p>
-          <a href="/auth/login">
+          <a href={apiUrl("/auth/login")}>
             <button type="button" className="primary" style={{ width: "100%", padding: "10px 14px" }}>
               เข้าสู่ระบบด้วย Google
             </button>
           </a>
+          <div style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              style={{ width: "100%" }}
+              onClick={() => setLoginServerOpen((v) => !v)}
+            >
+              ⚙️ ตั้งค่าเซิร์ฟเวอร์ {loginServerOpen ? "▲" : "▼"}
+            </button>
+          </div>
+          {loginServerOpen && (
+            <div
+              style={{
+                marginTop: 12,
+                paddingTop: 12,
+                borderTop: "1px solid var(--border)",
+              }}
+            >
+              {serverForm}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -259,6 +438,9 @@ export function App() {
               </button>
             </>
           )}
+          <button type="button" title="Server Settings" onClick={() => setServerModal(true)}>
+            ⚙️ Server
+          </button>
           <span style={{ color: "var(--muted)", fontSize: 12 }}>{me.email}</span>
           <button
             type="button"
@@ -344,6 +526,20 @@ export function App() {
               }}
               style={{ width: "100%" }}
             />
+          </div>
+        </div>
+      )}
+
+      {serverModal && (
+        <div className="modal-backdrop" onClick={() => setServerModal(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <strong style={{ fontSize: 14 }}>ตั้งค่าการเชื่อมต่อเซิร์ฟเวอร์</strong>
+              <button type="button" onClick={() => setServerModal(false)}>
+                ✕
+              </button>
+            </div>
+            {serverForm}
           </div>
         </div>
       )}

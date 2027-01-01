@@ -294,3 +294,33 @@ async def test_artifact_origin_redirect_and_rate_limit_429(
         assert client.post("/v1/tasks", json={"goal": "g1"}, headers=origin_hdr).status_code == 201
         assert client.post("/v1/tasks", json={"goal": "g2"}, headers=origin_hdr).status_code == 201
         assert client.post("/v1/tasks", json={"goal": "g3"}, headers=origin_hdr).status_code == 429
+
+
+async def test_allowed_origins_cors_and_csrf_protection(
+    pg_pools: Any,
+    tmp_path: Path,
+) -> None:
+    admin_pool, api_pool, _ = pg_pools
+    settings = make_settings(
+        tmp_path,
+        allowed_origins=["https://localhost"],
+    )
+    _, tok = await create_user_with_session(api_pool, admin_pool, "cors-u", "cors@test.local")
+    app = create_app(settings, run_migrations=False)
+    with TestClient(app) as client:
+        client.cookies.set(SESSION_COOKIE, tok)
+        ok = client.post(
+            "/v1/tasks",
+            json={"goal": "from android"},
+            headers={"Origin": "https://localhost"},
+        )
+        assert ok.status_code == 201
+        assert ok.headers.get("access-control-allow-origin") == "https://localhost"
+        assert ok.headers.get("access-control-allow-credentials") == "true"
+
+        blocked = client.post(
+            "/v1/tasks",
+            json={"goal": "from evil"},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert blocked.status_code == 403

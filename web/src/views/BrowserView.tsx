@@ -1,5 +1,6 @@
 import { useEffect, useState, type MouseEvent } from "react";
 import { api, type TaskStatus } from "../api";
+import { apiUrl } from "../platform";
 
 interface Props {
   taskId: string;
@@ -104,7 +105,7 @@ export function BrowserView({
       {error && <div style={{ color: "var(--err)", padding: "4px 10px", fontSize: 12 }}>{error}</div>}
       <div style={{ flex: 1, overflow: "auto", padding: 10, display: "flex", justifyContent: "center" }}>
         <img
-          src={`/v1/tasks/${taskId}/screen?t=${tick}`}
+          src={apiUrl(`/v1/tasks/${taskId}/screen?t=${tick}`)}
           alt="Live browser view"
           onClick={(e) => void handleImageClick(e)}
           style={{

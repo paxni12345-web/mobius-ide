@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { apiUrl } from "./platform";
 import type { PendingApproval } from "./useTask";
 
 interface Props {
@@ -41,7 +42,10 @@ export function ApprovalCard({ taskId, approval, onDecide }: Props) {
         </pre>
       )}
       {isBrowser && (
-        <img src={`/v1/tasks/${taskId}/screen?ts=${approval.call_id}`} alt="Approval screen preview" />
+        <img
+          src={apiUrl(`/v1/tasks/${taskId}/screen?ts=${approval.call_id}`)}
+          alt="Approval screen preview"
+        />
       )}
       <input
         placeholder="เหตุผล (ถ้ามี)"
