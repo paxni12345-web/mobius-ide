@@ -1,0 +1,120 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-mobius}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-mobius}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  proxy:
+    image: ubuntu/squid:6.6-24.04_beta
+    volumes:
+      - ./docker/squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      mobius-egress:
+        ipv4_address: 172.31.0.2
+      egress:
+
+  sandbox-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # ONLY sandbox-manager touches containerd / /dev/kvm (specs 05, 09, 20).
+    # It has NO internet access and exposes NO host ports.
+    command: ["python3", "-m", "mobius.sandbox.manager"]
+    env_file:
+      - .env
+    volumes:
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock
+    devices:
+      - /dev/kvm:/dev/kvm
+    networks:
+      - internal
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "mobius.api.app:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - mobius_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      proxy:
+        condition: service_started
+      sandbox-manager:
+        condition: service_started
+    networks:
+      - internal
+      - egress
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python3", "-m", "mobius.agent.worker"]
+    env_file:
+      - .env
+    volumes:
+      - mobius_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      proxy:
+        condition: service_started
+      sandbox-manager:
+        condition: service_started
+    networks:
+      - internal
+      - egress
+
+  sandbox-image:
+    profiles: ["build"]
+    build:
+      context: .
+      dockerfile: docker/sandbox.Dockerfile
+    image: ${MOBIUS_SANDBOX_IMAGE:-mobius-sandbox:1}
+
+  browser-image:
+    profiles: ["build"]
+    build:
+      context: .
+      dockerfile: docker/browser.Dockerfile
+    image: ${MOBIUS_BROWSER_IMAGE:-mobius-browser:1}
+
+volumes:
+  pgdata:
+  mobius_data:
+
+networks:
+  internal:
+    internal: true
+  egress:
+  mobius-box:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  mobius-egress:
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24

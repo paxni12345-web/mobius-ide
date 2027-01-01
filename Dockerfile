@@ -1,0 +1,22 @@
+FROM node:22-alpine AS web-build
+WORKDIR /web
+COPY web/package.json ./
+RUN npm install --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+FROM python:3.12-slim AS runtime
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml ./
+COPY src ./src
+COPY migrations ./migrations
+COPY --from=web-build /web/dist ./web/dist
+
+RUN pip install --no-cache-dir .
+
+CMD ["uvicorn", "mobius.api.app:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]

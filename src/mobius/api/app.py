@@ -1,0 +1,123 @@
+"""FastAPI app factory with CSP/HSTS/Origin middleware, lifespan, and static web/dist serving."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from mobius.api.auth import check_origin
+from mobius.api.auth import router as auth_router
+from mobius.api.limits import RateLimiter
+from mobius.api.notifier import Notifier
+from mobius.api.routes import router as api_router
+from mobius.config import Settings, load_settings
+from mobius.logging import configure_logging, register_secrets
+from mobius.store import db
+
+
+def create_app(
+    settings: Settings,
+    *,
+    run_migrations: bool = True,
+    web_dist: Path | None = None,
+) -> FastAPI:
+    """Create the Möbius.ide FastAPI app enforcing RLS via api_database_url."""
+    register_secrets(settings.secret_values())
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        admin_url = settings.database_url
+        api_url = settings.api_database_url or settings.database_url
+        admin_pool = await db.create_pool(admin_url, min_size=1, max_size=5)
+        if run_migrations:
+            migrations_dir = await asyncio.to_thread(
+                lambda: Path(__file__).resolve().parents[3] / "migrations"
+            )
+            if await asyncio.to_thread(migrations_dir.is_dir):
+                await db.migrate(admin_pool, migrations_dir)
+
+        api_pool = (
+            await db.create_pool(api_url, min_size=1, max_size=15)
+            if api_url != admin_url
+            else admin_pool
+        )
+        notifier = Notifier(admin_url)
+        await notifier.start()
+        http = httpx.AsyncClient(timeout=30.0)
+
+        app.state.admin_pool = admin_pool
+        app.state.api_pool = api_pool
+        app.state.notifier = notifier
+        app.state.http = http
+        app.state.rate_limiter = RateLimiter(settings.rate_limit_per_minute)
+        try:
+            yield
+        finally:
+            await notifier.stop()
+            await http.aclose()
+            if api_pool is not admin_pool:
+                await api_pool.close()
+            await admin_pool.close()
+
+    app = FastAPI(title="Möbius.ide API", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.rate_limiter = RateLimiter(settings.rate_limit_per_minute)
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        if request.url.path.startswith("/v1/") or request.url.path == "/auth/logout":
+            try:
+                check_origin(request, settings)
+            except Exception as exc:
+                status = getattr(exc, "status_code", 403)
+                detail = getattr(exc, "detail", "Origin mismatch")
+                return JSONResponse({"detail": detail}, status_code=status)
+
+        resp: Response = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault(
+            "Strict-Transport-Security", "max-age=63072000; includeSubDomains"
+        )
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "img-src 'self' data: blob:; "
+                "connect-src 'self'; "
+                "frame-src 'self' blob: data:; "
+                "object-src 'none'; "
+                "base-uri 'self'; "
+                "frame-ancestors 'none'"
+            ),
+        )
+        return resp
+
+    app.include_router(auth_router)
+    app.include_router(api_router)
+
+    dist_dir = web_dist or (Path(__file__).resolve().parents[3] / "web" / "dist")
+    if dist_dir.is_dir():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        async def serve_index() -> FileResponse:
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+def app_factory() -> FastAPI:
+    """Entrypoint for `uvicorn mobius.api.app:app_factory --factory` (spec 09)."""
+    configure_logging()
+    return create_app(load_settings())
