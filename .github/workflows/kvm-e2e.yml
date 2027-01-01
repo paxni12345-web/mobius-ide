@@ -381,7 +381,7 @@ jobs:
           echo "${RULESET}" | grep -F "meta nfproto ipv6 drop"
           echo "${RULESET}" | grep -F "private6"
           echo "${RULESET}" | grep -F "meta protocol ip6 drop"
-          sudo nerdctl --address /run/containerd/containerd.sock exec "mobius-${TASK_ID}" \
+          timeout 30 sudo nerdctl --address /run/containerd/containerd.sock exec -i "mobius-${TASK_ID}" \
             python3 - <<'PYV6'
           import socket, subprocess, sys
           res = subprocess.run(["ip", "-6", "addr", "show", "scope", "global"], text=True, capture_output=True)
@@ -403,7 +403,7 @@ jobs:
 
           echo "=== LIVE ACCOUNT DELETION CLEANUP TEST ==="
           docker compose exec -T api sh -c "mkdir -p /data/screens/${TASK_ID} && printf '\xff\xd8\xffSHOT' > /data/screens/${TASK_ID}/screen.jpg"
-          DEL_OUT="$(curl -fsS -X DELETE http://127.0.0.1:8000/v1/me \
+          DEL_OUT="$(curl -fsS --max-time 60 -X DELETE http://127.0.0.1:8000/v1/me \
             -H 'Origin: https://mobius.example.com' \
             -H "Cookie: mobius_session=${RAW_TOKEN}")"
           echo "DELETE /v1/me response: ${DEL_OUT}"
