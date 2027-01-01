@@ -79,12 +79,23 @@ cd ../android && ./gradlew assembleDebug
 # Output: android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Automated CI Builds (`.github/workflows/build-apps.yml`)
-Every push to `main` runs:
-- `backend-checks` (`ruff`, `mypy`)
-- `web` (`tsc --noEmit`, `vite build`, unit tests)
-- `desktop` matrix builds on Linux (`.AppImage`/`.deb`), Windows (`.exe`), and macOS (`.dmg`)
-- `android` debug APK build (`app-debug.apk`)
+## Cloud Architecture & Deployment (Spec 30)
+
+Backend, PostgreSQL, Kata sandbox server, and S3-compatible object storage all run in the cloud; user devices act strictly as thin clients (installable **PWA**, **Electron Desktop**, or **Capacitor Android**). Closing the app does not stop running tasks — reopening from any device resumes live events via SSE from `last_seq`.
+
+- **Cloud Settings (`src/mobius/config.py`)**: `MOBIUS_PUBLIC_URL` enforces `https://`; supports `MOBIUS_S3_ENDPOINT`, `MOBIUS_S3_BUCKET`, `MOBIUS_S3_KEY`, `MOBIUS_S3_SECRET`, `MOBIUS_S3_REGION`, and `MOBIUS_SANDBOX_TLS_CA`.
+- **BlobStore (`src/mobius/store/artifacts.py`)**: `BlobStore` interface with `LocalBlobStore` and zero-dependency AWS SigV4 `S3BlobStore` (compatible with AWS S3, Cloudflare R2, MinIO, Backblaze B2) for task artifacts and browser screenshots.
+- **PWA (`web/manifest.webmanifest`, `web/public/sw.js`, `web/src/pwa.ts`)**: `name: "Möbius"`, `display: "standalone"`, Möbius ring icons (`192×192`, `512×512`), static-shell-only Service Worker (never caches `/v1` or `/auth`), update refresh prompt, `>= 44px` touch targets with button equivalents for every shortcut on tablet/mobile, and automatic SSE resume from `last_seq` on foreground/online.
+- **Deploy Files**:
+  - [deploy/compose.app.yml](deploy/compose.app.yml) — Caddy (auto HTTPS) + internal-only `api` & `worker` (optional `selfhosted-db` profile)
+  - [deploy/Caddyfile](deploy/Caddyfile) — HTTPS + unbuffered SSE (`flush_interval -1`) + `no-cache` for PWA shell/SW
+  - [deploy/compose.sandbox.md](deploy/compose.sandbox.md) — Linux `/dev/kvm` sandbox server (`containerd` + `nerdctl` + Kata + `nftables` + private TLS)
+  - [deploy/.env.example](deploy/.env.example) — Cloud environment template
+  - [docs/runbook.md](docs/runbook.md) — Fresh install, upgrade, rollback, and daily backup/restore runbook
+
+## Automated CI & Deploy Workflows
+- [`.github/workflows/build-apps.yml`](.github/workflows/build-apps.yml): `backend-checks` (`ruff`, `mypy`), `web` (`tsc --noEmit`, `vite build`, unit tests), `desktop` matrix builds (Linux `.AppImage`/`.deb`, Windows `.exe`, macOS `.dmg`), and `android` debug APK (`app-debug.apk`).
+- [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): Full test gate (`web` + `desktop` + `backend` `pytest` on PostgreSQL 16) → GHCR image build/push → SSH deploy to App Server with automatic rollback on failed `/healthz` (when `DEPLOY_HOST` secret is configured).
 
 ## Note on Test Environment
-Tests run against real PostgreSQL 16 with real `mobius_api` (`NOBYPASSRLS`) and `mobius_worker` roles; only the LLM provider is faked via `ScriptedProvider` (per spec `10`). On hosts without `/dev/kvm`, Kata preflight and command construction are verified via unit tests and must also pass live preflight on the KVM production sandbox host before startup.
+Tests run against real PostgreSQL 16 with real `mobius_api` (`NOBYPASSRLS`) and `mobius_worker` roles; only the LLM provider is faked via `ScriptedProvider` (per spec `10`), and `S3BlobStore` is tested end-to-end against a local SigV4-verifying fake S3 HTTP server. On hosts without `/dev/kvm`, Kata preflight and command construction are verified via unit tests and must also pass live preflight on the KVM production sandbox host before startup.

@@ -1,0 +1,105 @@
+name: mobius-app
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    env_file:
+      - .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - app_internal
+      - egress
+
+  api:
+    image: ${MOBIUS_IMAGE:-ghcr.io/paxni12345-web/mobius-ide:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["uvicorn", "mobius.api.app:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - .env
+    # Internal port only: all external access goes through Caddy HTTPS (spec 30).
+    expose:
+      - "8000"
+    volumes:
+      - ./certs:/etc/mobius/certs:ro
+      - mobius_fallback_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - app_internal
+      - egress
+
+  worker:
+    image: ${MOBIUS_IMAGE:-ghcr.io/paxni12345-web/mobius-ide:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["python3", "-m", "mobius.agent.worker"]
+    env_file:
+      - .env
+    volumes:
+      - ./certs:/etc/mobius/certs:ro
+      - mobius_fallback_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    networks:
+      - app_internal
+      - egress
+
+  # Optional self-hosted PostgreSQL when not using a managed database.
+  # Never publishes host ports — reachable only inside app_internal.
+  postgres:
+    profiles: ["selfhosted-db"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-mobius}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-mobius}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - app_internal
+
+volumes:
+  caddy_data:
+  caddy_config:
+  mobius_fallback_data:
+  pgdata:
+
+networks:
+  app_internal:
+    internal: true
+  egress:

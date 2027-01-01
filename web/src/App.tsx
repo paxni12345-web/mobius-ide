@@ -17,6 +17,7 @@ import {
   normalizeServerUrl,
   setServerUrl,
 } from "./platform";
+import { registerServiceWorker, type BeforeInstallPromptEvent } from "./pwa";
 import { StatusBar } from "./StatusBar";
 import { TaskList } from "./TaskList";
 import { useTask } from "./useTask";
@@ -25,6 +26,27 @@ type BottomTab = "plan" | "terminal" | "agents";
 type MobilePane = "sidebar" | "editor" | "panel" | "chat";
 
 const DEFAULT_BROWSER_TAB: EditorTab = { id: "browser", kind: "browser", title: "Browser สด" };
+const LAST_TASK_STORAGE_KEY = "mobius_last_task_id";
+
+function readLastTaskId(): string | null {
+  try {
+    return window.localStorage?.getItem(LAST_TASK_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastTaskId(id: string | null): void {
+  try {
+    if (id) {
+      window.localStorage?.setItem(LAST_TASK_STORAGE_KEY, id);
+    } else {
+      window.localStorage?.removeItem(LAST_TASK_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota/privacy mode errors
+  }
+}
 
 export function App() {
   const platform = detectPlatform();
@@ -44,6 +66,10 @@ export function App() {
   const [takeover, setTakeover] = useState(false);
   const [credits, setCredits] = useState(0);
 
+  // PWA update & install prompts (spec 30)
+  const [swUpdate, setSwUpdate] = useState<(() => void) | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
   // Server connection settings (used by Desktop & Android apps, optional on Web)
   const [serverModal, setServerModal] = useState(false);
   const [loginServerOpen, setLoginServerOpen] = useState(platform !== "web");
@@ -54,6 +80,12 @@ export function App() {
 
   const { state, connection } = useTask(selectedTask?.id ?? null, selectedTask?.status ?? "QUEUED");
 
+  function selectTask(task: Task | null) {
+    setSelectedTask(task);
+    setTakeover(task ? task.takeover : false);
+    writeLastTaskId(task ? task.id : null);
+  }
+
   async function loadAuthAndTasks() {
     setAuthChecked(false);
     try {
@@ -63,10 +95,11 @@ export function App() {
       const list = await api.listTasks();
       setTasks(list);
       if (list.length > 0) {
-        setSelectedTask(list[0]);
-        setTakeover(list[0].takeover);
+        const lastId = readLastTaskId();
+        const restored = (lastId ? list.find((t) => t.id === lastId) : undefined) ?? list[0];
+        selectTask(restored);
       } else {
-        setSelectedTask(null);
+        selectTask(null);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -78,6 +111,45 @@ export function App() {
       setAuthChecked(true);
     }
   }
+
+  // Register Service Worker update listener & install prompt (web PWA only)
+  useEffect(() => {
+    const unregisterSw = registerServiceWorker((applyUpdate) => {
+      setSwUpdate(() => applyUpdate);
+    });
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => {
+      unregisterSw();
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
+  }, []);
+
+  // Refresh task list silently when returning to the app (multi-device sync per spec 30)
+  useEffect(() => {
+    if (!me) return;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void api
+        .listTasks()
+        .then((list) => {
+          setTasks(list);
+          setSelectedTask((cur) => {
+            if (!cur) return list[0] ?? null;
+            return list.find((t) => t.id === cur.id) ?? cur;
+          });
+        })
+        .catch(() => undefined);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [me?.id]);
 
   useEffect(() => {
     if (platform === "electron" && window.mobiusDesktop) {
@@ -148,11 +220,14 @@ export function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         setSaveSignal((s) => s + 1);
+      } else if (e.key === "Escape") {
+        if (quickOpen) setQuickOpen(false);
+        if (serverModal) setServerModal(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [quickOpen, serverModal]);
 
   async function saveServerConfig() {
     setServerBusy(true);
@@ -196,12 +271,26 @@ export function App() {
     }
   }
 
+  async function handleInstallPwa() {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => undefined);
+    setInstallPrompt(null);
+  }
+
   async function handleCreateTask(goal: string) {
     const task = await api.createTask(goal);
     setTasks((prev) => [task, ...prev]);
-    setSelectedTask(task);
-    setTakeover(task.takeover);
+    selectTask(task);
     setMobilePane("chat");
+  }
+
+  function submitQuickOpen() {
+    const trimmed = quickQuery.trim();
+    if (!trimmed) return;
+    openCodeFile(trimmed);
+    setQuickQuery("");
+    setQuickOpen(false);
   }
 
   function openCodeFile(path: string) {
@@ -234,6 +323,15 @@ export function App() {
   const platformLabel =
     platform === "electron" ? "Desktop" : platform === "android" ? "Android" : "Web";
 
+  const updateBannerNode = swUpdate ? (
+    <div className="update-banner" role="status">
+      <span>พบเวอร์ชันใหม่ของ Möbius</span>
+      <button type="button" className="primary" onClick={() => swUpdate()}>
+        รีเฟรชอัปเดต
+      </button>
+    </div>
+  ) : null;
+
   const serverForm = (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, textAlign: "left" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -244,9 +342,7 @@ export function App() {
         URL เซิร์ฟเวอร์ Möbius.ide
         <input
           type="url"
-          placeholder={
-            platform === "android" ? "https://mobius.example.com หรือ http://10.0.2.2:8000" : "http://127.0.0.1:8000"
-          }
+          placeholder="https://mobius.example.com"
           value={serverInput}
           onChange={(e) => setServerInput(e.target.value)}
           onKeyDown={(e) => {
@@ -272,48 +368,65 @@ export function App() {
   );
 
   if (!authChecked) {
-    return <div className="auth-screen">กำลังโหลด...</div>;
+    return (
+      <div className="ide-shell">
+        {updateBannerNode}
+        <div className="auth-screen" style={{ flex: 1 }}>
+          กำลังโหลด...
+        </div>
+      </div>
+    );
   }
 
   // Spec 18: No API key input; sign in exclusively via Google OIDC cookie session.
   if (!me) {
     return (
-      <div className="auth-screen">
-        <div className="auth-card">
-          <div style={{ marginBottom: 8 }}>
-            <span className="badge">{platformLabel}</span>
-          </div>
-          <h1 style={{ margin: "0 0 8px", fontSize: 26 }}>
-            Möbius<span style={{ color: "var(--accent)" }}>.ide</span>
-          </h1>
-          <p style={{ color: "var(--muted)", margin: "0 0 20px", lineHeight: 1.5 }}>
-            General AI Agent IDE — วางแผน ค้นเว็บ ใช้เบราว์เซอร์ แตก agent ย่อย และส่งมอบไฟล์สด
-          </p>
-          <a href={apiUrl("/auth/login")}>
-            <button type="button" className="primary" style={{ width: "100%", padding: "10px 14px" }}>
-              เข้าสู่ระบบด้วย Google
-            </button>
-          </a>
-          <div style={{ marginTop: 14 }}>
-            <button
-              type="button"
-              style={{ width: "100%" }}
-              onClick={() => setLoginServerOpen((v) => !v)}
-            >
-              ⚙️ ตั้งค่าเซิร์ฟเวอร์ {loginServerOpen ? "▲" : "▼"}
-            </button>
-          </div>
-          {loginServerOpen && (
-            <div
-              style={{
-                marginTop: 12,
-                paddingTop: 12,
-                borderTop: "1px solid var(--border)",
-              }}
-            >
-              {serverForm}
+      <div className="ide-shell">
+        {updateBannerNode}
+        <div className="auth-screen" style={{ flex: 1 }}>
+          <div className="auth-card">
+            <div style={{ marginBottom: 8 }}>
+              <span className="badge">{platformLabel}</span>
             </div>
-          )}
+            <h1 style={{ margin: "0 0 8px", fontSize: 26 }}>
+              Möbius<span style={{ color: "var(--accent)" }}>.ide</span>
+            </h1>
+            <p style={{ color: "var(--muted)", margin: "0 0 20px", lineHeight: 1.5 }}>
+              General AI Agent IDE — วางแผน ค้นเว็บ ใช้เบราว์เซอร์ แตก agent ย่อย และส่งมอบไฟล์สด
+            </p>
+            <a href={apiUrl("/auth/login")}>
+              <button type="button" className="primary" style={{ width: "100%", padding: "10px 14px" }}>
+                เข้าสู่ระบบด้วย Google
+              </button>
+            </a>
+            {installPrompt && (
+              <div style={{ marginTop: 10 }}>
+                <button type="button" style={{ width: "100%" }} onClick={() => void handleInstallPwa()}>
+                  📲 ติดตั้งแอป
+                </button>
+              </div>
+            )}
+            <div style={{ marginTop: 14 }}>
+              <button
+                type="button"
+                style={{ width: "100%" }}
+                onClick={() => setLoginServerOpen((v) => !v)}
+              >
+                ⚙️ ตั้งค่าเซิร์ฟเวอร์ {loginServerOpen ? "▲" : "▼"}
+              </button>
+            </div>
+            {loginServerOpen && (
+              <div
+                style={{
+                  marginTop: 12,
+                  paddingTop: 12,
+                  borderTop: "1px solid var(--border)",
+                }}
+              >
+                {serverForm}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -324,10 +437,7 @@ export function App() {
       <TaskList
         tasks={tasks}
         selectedId={selectedTask?.id ?? null}
-        onSelect={(t) => {
-          setSelectedTask(t);
-          setTakeover(t.takeover);
-        }}
+        onSelect={selectTask}
         onCreate={handleCreateTask}
       />
     ) : activityTab === "explorer" ? (
@@ -355,6 +465,7 @@ export function App() {
       onSelectTab={setActiveTabId}
       onCloseTab={closeTab}
       onTakeoverChange={setTakeover}
+      onQuickOpen={() => setQuickOpen(true)}
     />
   );
 
@@ -404,6 +515,7 @@ export function App() {
 
   return (
     <div className="ide-shell">
+      {updateBannerNode}
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
@@ -437,6 +549,14 @@ export function App() {
                 Stop
               </button>
             </>
+          )}
+          <button type="button" title="เปิดไฟล์ (Ctrl+P)" onClick={() => setQuickOpen(true)}>
+            📂 เปิดไฟล์
+          </button>
+          {installPrompt && (
+            <button type="button" title="ติดตั้งแอป" onClick={() => void handleInstallPwa()}>
+              📲 ติดตั้งแอป
+            </button>
           )}
           <button type="button" title="Server Settings" onClick={() => setServerModal(true)}>
             ⚙️ Server
@@ -479,14 +599,32 @@ export function App() {
       </div>
 
       <div className="mobile-layout">
-        <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
-          {mobilePane === "sidebar"
-            ? sidebarNode
-            : mobilePane === "editor"
-              ? editorNode
-              : mobilePane === "panel"
-                ? panelNode
-                : chatNode}
+        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+          {mobilePane === "sidebar" ? (
+            <>
+              <div className="mobile-subtabs">
+                <button type="button" className={activityTab === "tasks" ? "active" : ""} onClick={() => setActivityTab("tasks")}>
+                  Tasks
+                </button>
+                <button type="button" className={activityTab === "explorer" ? "active" : ""} onClick={() => setActivityTab("explorer")}>
+                  Files
+                </button>
+                <button type="button" className={activityTab === "memories" ? "active" : ""} onClick={() => setActivityTab("memories")}>
+                  Memory
+                </button>
+                <button type="button" className={activityTab === "billing" ? "active" : ""} onClick={() => setActivityTab("billing")}>
+                  Credits
+                </button>
+              </div>
+              <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>{sidebarNode}</div>
+            </>
+          ) : mobilePane === "editor" ? (
+            editorNode
+          ) : mobilePane === "panel" ? (
+            panelNode
+          ) : (
+            chatNode
+          )}
         </div>
         <nav className="mobile-tabs">
           <button type="button" className={mobilePane === "sidebar" ? "active" : ""} onClick={() => setMobilePane("sidebar")}>
@@ -509,23 +647,34 @@ export function App() {
       {quickOpen && (
         <div className="modal-backdrop" onClick={() => setQuickOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div style={{ marginBottom: 8, fontWeight: 600 }}>เปิดไฟล์ใน /workspace (Ctrl+P)</div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <strong style={{ fontWeight: 600 }}>เปิดไฟล์ใน /workspace (Ctrl+P)</strong>
+              <button type="button" onClick={() => setQuickOpen(false)}>
+                ปิด
+              </button>
+            </div>
             <input
               autoFocus
               placeholder="เช่น report.md หรือ src/main.py"
               value={quickQuery}
               onChange={(e) => setQuickQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && quickQuery.trim()) {
-                  openCodeFile(quickQuery.trim());
-                  setQuickQuery("");
-                  setQuickOpen(false);
+                if (e.key === "Enter") {
+                  submitQuickOpen();
                 } else if (e.key === "Escape") {
                   setQuickOpen(false);
                 }
               }}
               style={{ width: "100%" }}
             />
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
+              <button type="button" onClick={() => setQuickOpen(false)}>
+                ปิด (Esc)
+              </button>
+              <button type="button" className="primary" disabled={!quickQuery.trim()} onClick={submitQuickOpen}>
+                เปิดไฟล์
+              </button>
+            </div>
           </div>
         </div>
       )}

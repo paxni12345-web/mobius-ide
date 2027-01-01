@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -49,10 +50,17 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     browser_trusted_domains: list[str] = Field(default_factory=list)
 
+    # Cloud object storage (S3-compatible) for artifacts and screenshots (spec 30)
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_key: SecretStr = SecretStr("")
+    s3_secret: SecretStr = SecretStr("")
+    s3_region: str = "us-east-1"
+
     worker_concurrency: int = 4
 
-    # Round C: multi-user auth (Google OIDC; MOBIUS_API_KEY removed per spec 18)
-    public_url: str = "http://127.0.0.1:8000"
+    # Round C & spec 30: multi-user auth (Google OIDC; public_url requires HTTPS)
+    public_url: str = "https://mobius.example.com"
     artifact_origin: str = ""
     allowed_origins: list[str] = Field(default_factory=list)
     google_client_id: str = ""
@@ -93,6 +101,8 @@ class Settings(BaseSettings):
             self.openai_api_key,
             self.sandbox_token,
             self.brave_api_key,
+            self.s3_key,
+            self.s3_secret,
             self.google_client_secret,
             self.session_secret,
             self.stripe_secret_key,
@@ -127,6 +137,19 @@ def validate_settings(settings: Settings) -> Settings:
     _validate_provider(settings, settings.primary_provider)
     if settings.fallback_provider is not None:
         _validate_provider(settings, settings.fallback_provider)
+    parsed_public = urlparse(settings.public_url.strip())
+    if parsed_public.scheme.lower() != "https" or not parsed_public.netloc:
+        raise ConfigError("MOBIUS_PUBLIC_URL must use https:// (spec 30)")
+    s3_fields = (
+        settings.s3_endpoint.strip(),
+        settings.s3_bucket.strip(),
+        settings.s3_key.get_secret_value().strip(),
+        settings.s3_secret.get_secret_value().strip(),
+    )
+    if any(s3_fields) and not all(s3_fields):
+        raise ConfigError(
+            "Partial S3 configuration: set s3_endpoint, s3_bucket, s3_key, and s3_secret together"
+        )
     if settings.browser_trusted_domains:
         raise ConfigError(
             "MOBIUS_BROWSER_TRUSTED_DOMAINS must be empty in public-launch mode (spec 21)"

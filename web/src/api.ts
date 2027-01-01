@@ -186,23 +186,32 @@ export const api = {
   },
 };
 
+export interface TaskStreamHandle {
+  stop: () => void;
+  reconnectNow: () => void;
+  getLastSeq: () => number;
+}
+
 export function streamTaskEvents(
   taskId: string,
   initialAfter: number,
   onEvent: (ev: MobiusEvent) => void,
-  onStatus: (state: "connecting" | "open" | "reconnecting") => void
-): () => void {
+  onStatus: (state: "connecting" | "open" | "reconnecting") => void,
+  fetchImpl: typeof fetch = fetch
+): TaskStreamHandle {
   let disposed = false;
   let lastSeq = initialAfter;
   let controller: AbortController | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakeRetry: (() => void) | null = null;
+  let delayMs = 500;
 
   async function loop(): Promise<void> {
-    let delayMs = 500;
     while (!disposed) {
       controller = new AbortController();
       onStatus(lastSeq === initialAfter ? "connecting" : "reconnecting");
       try {
-        const resp = await fetch(apiUrl(`/v1/tasks/${taskId}/events?after=${lastSeq}`), {
+        const resp = await fetchImpl(apiUrl(`/v1/tasks/${taskId}/events?after=${lastSeq}`), {
           credentials: "include",
           headers: {
             Accept: "text/event-stream",
@@ -246,15 +255,48 @@ export function streamTaskEvents(
       }
       if (!disposed) {
         onStatus("reconnecting");
-        await new Promise((r) => setTimeout(r, delayMs));
+        await new Promise<void>((resolve) => {
+          wakeRetry = resolve;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            wakeRetry = null;
+            resolve();
+          }, delayMs);
+        });
         delayMs = Math.min(delayMs * 2, 5000);
       }
     }
   }
 
   void loop();
-  return () => {
-    disposed = true;
-    controller?.abort();
+  return {
+    stop: () => {
+      disposed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (wakeRetry !== null) {
+        const wake = wakeRetry;
+        wakeRetry = null;
+        wake();
+      }
+      controller?.abort();
+    },
+    reconnectNow: () => {
+      if (disposed) return;
+      delayMs = 500;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (wakeRetry !== null) {
+        const wake = wakeRetry;
+        wakeRetry = null;
+        wake();
+      }
+      controller?.abort();
+    },
+    getLastSeq: () => lastSeq,
   };
 }

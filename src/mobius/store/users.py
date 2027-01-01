@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -12,6 +11,8 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+from mobius.store import artifacts as artifacts_store
+from mobius.store.artifacts import BlobStore
 from mobius.store.db import PoolOrConn, acquire_conn, user_tx
 from mobius.types import User
 
@@ -155,9 +156,15 @@ def _unlink_files(paths: list[Path]) -> None:
         path.unlink(missing_ok=True)
 
 
-async def delete_account(pool: PoolOrConn, data_dir: Path, user_id: UUID) -> None:
-    """Delete user's operational data and artifact files while preserving ledger records."""
-    artifact_paths: list[Path] = []
+async def delete_account(
+    pool: PoolOrConn,
+    data_dir: Path,
+    user_id: UUID,
+    *,
+    blob_store: BlobStore | None = None,
+) -> None:
+    """Delete user's operational data and artifact blobs while preserving ledger records."""
+    artifact_keys: list[str] = []
     async with user_tx(pool, user_id) as conn:
         art_rows = await conn.fetch(
             """
@@ -168,7 +175,11 @@ async def delete_account(pool: PoolOrConn, data_dir: Path, user_id: UUID) -> Non
             user_id,
         )
         for r in art_rows:
-            artifact_paths.append(data_dir / "artifacts" / str(r["id"]))
+            artifact_keys.append(artifacts_store.artifact_key(r["id"]))
         await conn.execute("SELECT account_anonymize_user($1)", user_id)
-    if artifact_paths:
-        await asyncio.to_thread(_unlink_files, artifact_paths)
+    if artifact_keys:
+        store: BlobStore = (
+            blob_store if blob_store is not None else artifacts_store.LocalBlobStore(data_dir)
+        )
+        for key in artifact_keys:
+            await store.delete(key)

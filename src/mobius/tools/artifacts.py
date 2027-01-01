@@ -27,6 +27,7 @@ async def _record_artifact(
         name,
         data,
         mime=mime,
+        blob_store=artifacts_store.build_blob_store(ctx.settings, client=ctx.http),
     )
     async with ctx.pool.acquire() as conn, conn.transaction():
         await events_store.append(

@@ -67,11 +67,15 @@ async def verify(
             if art.size <= 0:
                 art_problems.append(f"Artifact {aid} ({art.name}) is empty")
                 continue
-            path = artifacts_store.open_path(ctx.settings.data_dir, art)
+            blob_store = artifacts_store.build_blob_store(ctx.settings, client=ctx.http)
             snippet = f"{art.name} ({art.mime}, {art.size} bytes)"
-            if path.is_file() and art.mime.startswith(("text/", "application/json")):
-                raw = path.read_bytes()[:4000].decode("utf-8", errors="replace")
-                snippet += f":\n{raw}"
+            if art.mime.startswith(("text/", "application/json")):
+                try:
+                    raw_bytes = await blob_store.get(artifacts_store.artifact_key(art.id))
+                    raw = raw_bytes[:4000].decode("utf-8", errors="replace")
+                    snippet += f":\n{raw}"
+                except NotFound:
+                    art_problems.append(f"Artifact {aid} blob missing")
             artifact_snippets.append(snippet)
 
         art_ok = len(art_problems) == 0

@@ -2,26 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
 from mobius.errors import SandboxError
+from mobius.store import artifacts as artifacts_store
 from mobius.store import events as events_store
 from mobius.tools.base import ToolContext, ToolOutput
 from mobius.tools.web import wrap_untrusted
 from mobius.types import ToolSpec
-
-
-def _save_screen_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
 
 
 async def _run_browser_action(
@@ -39,8 +31,12 @@ async def _run_browser_action(
     url = str(snapshot.get("url", ""))
     try:
         jpeg = await ctx.browser.screenshot()
-        screen_path = ctx.settings.data_dir / str(ctx.task_id) / "screen.jpg"
-        await asyncio.to_thread(_save_screen_bytes, screen_path, jpeg)
+        blob_store = artifacts_store.build_blob_store(ctx.settings, client=ctx.http)
+        await blob_store.put(
+            artifacts_store.screen_key(ctx.task_id),
+            jpeg,
+            content_type="image/jpeg",
+        )
     except SandboxError:
         pass
 

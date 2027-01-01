@@ -20,6 +20,7 @@ from mobius.api.notifier import Notifier
 from mobius.api.routes import router as api_router
 from mobius.config import Settings, load_settings
 from mobius.logging import configure_logging, register_secrets
+from mobius.store import artifacts as artifacts_store
 from mobius.store import db
 
 
@@ -52,16 +53,21 @@ def create_app(
         notifier = Notifier(admin_url)
         await notifier.start()
         http = httpx.AsyncClient(timeout=30.0)
+        sandbox_http = httpx.AsyncClient(timeout=660.0, verify=settings.sandbox_tls_ca or True)
+        blob_store = artifacts_store.build_blob_store(settings, client=http)
 
         app.state.admin_pool = admin_pool
         app.state.api_pool = api_pool
         app.state.notifier = notifier
         app.state.http = http
+        app.state.sandbox_http = sandbox_http
+        app.state.blob_store = blob_store
         app.state.rate_limiter = RateLimiter(settings.rate_limit_per_minute)
         try:
             yield
         finally:
             await notifier.stop()
+            await sandbox_http.aclose()
             await http.aclose()
             if api_pool is not admin_pool:
                 await api_pool.close()
@@ -95,6 +101,8 @@ def create_app(
                 "img-src 'self' data: blob:; "
                 "connect-src 'self'; "
                 "frame-src 'self' blob: data:; "
+                "worker-src 'self'; "
+                "manifest-src 'self'; "
                 "object-src 'none'; "
                 "base-uri 'self'; "
                 "frame-ancestors 'none'"
@@ -126,10 +134,38 @@ def create_app(
         assets_dir = dist_dir / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        icons_dir = dist_dir / "icons"
+        if icons_dir.is_dir():
+            app.mount("/icons", StaticFiles(directory=icons_dir), name="icons")
+
+        manifest_file = dist_dir / "manifest.webmanifest"
+        if manifest_file.is_file():
+
+            @app.get("/manifest.webmanifest", include_in_schema=False)
+            async def serve_manifest() -> FileResponse:
+                return FileResponse(
+                    manifest_file,
+                    media_type="application/manifest+json",
+                    headers={"Cache-Control": "no-cache"},
+                )
+
+        sw_file = dist_dir / "sw.js"
+        if sw_file.is_file():
+
+            @app.get("/sw.js", include_in_schema=False)
+            async def serve_sw() -> FileResponse:
+                return FileResponse(
+                    sw_file,
+                    media_type="application/javascript",
+                    headers={"Cache-Control": "no-cache"},
+                )
 
         @app.get("/", include_in_schema=False)
         async def serve_index() -> FileResponse:
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(
+                dist_dir / "index.html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     return app
 

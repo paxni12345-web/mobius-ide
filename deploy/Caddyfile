@@ -1,0 +1,58 @@
+{
+  email {$ACME_EMAIL}
+}
+
+{$MOBIUS_DOMAIN} {
+  encode zstd gzip
+
+  header {
+    Strict-Transport-Security "max-age=63072000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "strict-origin-when-cross-origin"
+  }
+
+  request_body {
+    max_size 55MB
+  }
+
+  # SSE must NEVER be buffered (spec 30).
+  @sse path /v1/tasks/*/events
+  handle @sse {
+    header Cache-Control "no-cache"
+    reverse_proxy api:8000 {
+      flush_interval -1
+      transport http {
+        read_timeout 0
+        write_timeout 0
+        dial_timeout 10s
+      }
+    }
+  }
+
+  # Ensure PWA manifest and service worker always revalidate for update prompts.
+  @pwa path /sw.js /manifest.webmanifest
+  handle @pwa {
+    header Cache-Control "no-cache"
+    reverse_proxy api:8000
+  }
+
+  handle {
+    reverse_proxy api:8000
+  }
+}
+
+# Optional isolated artifact download origin (uncomment and set MOBIUS_ARTIFACT_ORIGIN):
+# {$MOBIUS_ARTIFACT_DOMAIN} {
+#   header {
+#     Content-Security-Policy "sandbox; default-src 'none'"
+#     X-Content-Type-Options "nosniff"
+#     Strict-Transport-Security "max-age=63072000; includeSubDomains"
+#   }
+#   @download path /v1/artifacts/*/download
+#   handle @download {
+#     reverse_proxy api:8000
+#   }
+#   handle {
+#     respond "Not Found" 404
+#   }
+# }

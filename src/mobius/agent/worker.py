@@ -126,6 +126,7 @@ async def run_worker(settings: Settings, *, owner: str | None = None) -> None:
         await db.migrate(pool, migrations_dir)
 
     http = httpx.AsyncClient(timeout=300.0)
+    sandbox_http = httpx.AsyncClient(timeout=660.0, verify=settings.sandbox_tls_ca or True)
     primary = _build_provider(settings.primary_provider, settings, http)
     fallback = (
         _build_provider(settings.fallback_provider, settings, http)
@@ -134,7 +135,15 @@ async def run_worker(settings: Settings, *, owner: str | None = None) -> None:
     )
     router = Router(primary, fallback)
     registry = build_default_registry()
-    runner = Runner(pool, router, registry, settings, worker_owner, http=http)
+    runner = Runner(
+        pool,
+        router,
+        registry,
+        settings,
+        worker_owner,
+        http=http,
+        sandbox_http=sandbox_http,
+    )
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -184,6 +193,7 @@ async def run_worker(settings: Settings, *, owner: str | None = None) -> None:
             t.cancel()
         if active:
             await asyncio.gather(*active, return_exceptions=True)
+        await sandbox_http.aclose()
         await http.aclose()
         await pool.close()
 

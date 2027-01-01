@@ -1,5 +1,6 @@
-import { useEffect, useReducer, useState } from "react";
-import { streamTaskEvents, type MobiusEvent, type TaskStatus } from "./api.ts";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { streamTaskEvents, type MobiusEvent, type TaskStatus, type TaskStreamHandle } from "./api.ts";
+import { detectPlatform } from "./platform.ts";
 
 export interface ChatMessage {
   seq: number;
@@ -221,24 +222,71 @@ export function useTask(taskId: string | null, initialStatus: TaskStatus = "QUEU
   const [connection, setConnection] = useState<"idle" | "connecting" | "open" | "reconnecting">(
     "idle"
   );
+  const handleRef = useRef<TaskStreamHandle | null>(null);
+
+  const reconnect = useCallback(() => {
+    handleRef.current?.reconnectNow();
+  }, []);
 
   useEffect(() => {
     if (!taskId) {
+      handleRef.current = null;
       dispatch({ type: "reset", status: "QUEUED" });
       setConnection("idle");
       return;
     }
     dispatch({ type: "reset", status: initialStatus });
-    const stop = streamTaskEvents(
+    const handle = streamTaskEvents(
       taskId,
       0,
       (event) => dispatch({ type: "event", event }),
       (status) => setConnection(status)
     );
+    handleRef.current = handle;
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        handle.reconnectNow();
+      }
+    };
+    const onOnline = () => handle.reconnectNow();
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        handle.reconnectNow();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("pageshow", onPageShow);
+
+    let removeAppState: (() => void) | undefined;
+    if (detectPlatform() === "android") {
+      void import("@capacitor/app")
+        .then(({ App: CapApp }) =>
+          CapApp.addListener("appStateChange", ({ isActive }) => {
+            if (isActive) {
+              handle.reconnectNow();
+            }
+          })
+        )
+        .then((listener) => {
+          removeAppState = () => void listener.remove();
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
-      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("pageshow", onPageShow);
+      removeAppState?.();
+      handle.stop();
+      if (handleRef.current === handle) {
+        handleRef.current = null;
+      }
     };
   }, [taskId]);
 
-  return { state, connection };
+  return { state, connection, reconnect };
 }

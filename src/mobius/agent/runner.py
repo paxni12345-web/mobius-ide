@@ -61,6 +61,7 @@ class Runner:
         owner: str,
         *,
         http: httpx.AsyncClient | None = None,
+        sandbox_http: httpx.AsyncClient | None = None,
         sandbox_factory: Any | None = None,
         browser_factory: Any | None = None,
     ) -> None:
@@ -70,6 +71,7 @@ class Runner:
         self._settings = settings
         self._owner = owner
         self._http = http
+        self._sandbox_http = sandbox_http
         self._sandbox_factory = sandbox_factory
         self._browser_factory = browser_factory
 
@@ -82,7 +84,7 @@ class Runner:
             self._settings.sandbox_image,
             manager_url=self._settings.sandbox_manager_url,
             token=self._settings.sandbox_token.get_secret_value(),
-            http=self._http,
+            http=self._sandbox_http or self._http,
         )
 
     def _make_browser(self, task_id: UUID) -> BrowserClient:
@@ -93,7 +95,7 @@ class Runner:
             task_id,
             manager_url=self._settings.sandbox_manager_url,
             token=self._settings.sandbox_token.get_secret_value(),
-            http=self._http,
+            http=self._sandbox_http or self._http,
             trusted_domains=self._settings.browser_trusted_domains,
         )
 

@@ -1,0 +1,169 @@
+name: Deploy Möbius.ide
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Optional existing GHCR image tag to deploy/rollback (leave empty to build current commit)"
+        required: false
+        type: string
+
+concurrency:
+  group: mobius-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: mobius_test
+        ports:
+          - "55432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mobius_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MOBIUS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:55432/mobius_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install WeasyPrint system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgdk-pixbuf-2.0-0 fonts-noto-core
+      - name: Install Python package and test deps
+        run: pip install -e ".[dev,render]"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build and test web app
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+          npm test
+      - name: Build and test desktop proxy
+        working-directory: desktop
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
+      - name: Backend lint, typecheck, and pytest
+        run: |
+          ruff check .
+          mypy src
+          pytest -v
+
+  build-push:
+    needs: test
+    if: ${{ !inputs.image_tag }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: [test, build-push]
+    if: ${{ always() && needs.test.result == 'success' && (needs.build-push.result == 'success' || needs.build-push.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check deployment target secret
+        id: check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "DEPLOY_HOST secret is not configured. Skipping remote SSH deploy."
+            echo "Configure DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_PATH, and var MOBIUS_DOMAIN to enable auto-deploy (see docs/runbook.md)."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Deploy over SSH with automatic rollback on failed healthcheck
+        if: steps.check.outputs.configured == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/mobius' }}
+          MOBIUS_DOMAIN: ${{ vars.MOBIUS_DOMAIN }}
+          TARGET_IMAGE: ${{ inputs.image_tag && format('ghcr.io/{0}:{1}', github.repository, inputs.image_tag) || needs.build-push.outputs.image_ref }}
+        run: |
+          TARGET_IMAGE_LOWER="$(echo "${TARGET_IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" bash -se <<EOF
+            set -euo pipefail
+            cd "${DEPLOY_PATH}"
+            PREV_IMAGE="\$(grep -E '^MOBIUS_IMAGE=' deploy/.env | cut -d= -f2- || true)"
+            git fetch origin main
+            git checkout --ff-only origin/main
+            if grep -q '^MOBIUS_IMAGE=' deploy/.env; then
+              sed -i "s|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=${TARGET_IMAGE_LOWER}|" deploy/.env
+            else
+              echo "MOBIUS_IMAGE=${TARGET_IMAGE_LOWER}" >> deploy/.env
+            fi
+            docker compose -f deploy/compose.app.yml --env-file deploy/.env pull api worker
+            docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans
+            HEALTH_URL="https://${MOBIUS_DOMAIN}/healthz"
+            for i in \$(seq 1 18); do
+              if curl -fsS "\$HEALTH_URL" >/dev/null; then
+                echo "Healthy: \$HEALTH_URL"
+                exit 0
+              fi
+              sleep 5
+            done
+            echo "Healthcheck failed for ${TARGET_IMAGE_LOWER}; rolling back to \${PREV_IMAGE}" >&2
+            if [ -n "\$PREV_IMAGE" ]; then
+              sed -i "s|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=\${PREV_IMAGE}|" deploy/.env
+              docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans
+            fi
+            exit 1
+          EOF

@@ -8,7 +8,7 @@ interface DesktopConfig {
   bounds?: { width: number; height: number };
 }
 
-const DEFAULT_SERVER_URL = "http://127.0.0.1:8000";
+const DEFAULT_SERVER_URL = process.env.MOBIUS_SERVER_URL || "https://mobius.example.com";
 
 let proxyServer: LoopbackProxyServer | null = null;
 let mainWindow: BrowserWindow | null = null;

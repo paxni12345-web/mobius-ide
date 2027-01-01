@@ -15,7 +15,7 @@ from uuid import UUID
 import asyncpg
 import stripe
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from mobius.api.auth import SESSION_COOKIE, current_user, require_admin
@@ -97,18 +97,29 @@ def _limiter(request: Request) -> RateLimiter:
     return rl
 
 
+def _blob_store(request: Request) -> artifacts_store.BlobStore:
+    store: artifacts_store.BlobStore | None = getattr(request.app.state, "blob_store", None)
+    if store is not None:
+        return store
+    return artifacts_store.build_blob_store(
+        _settings(request),
+        client=getattr(request.app.state, "http", None),
+    )
+
+
 def _sandbox_for(request: Request, task_id: UUID) -> Sandbox:
     factory = getattr(request.app.state, "sandbox_factory", None)
     if factory is not None:
         sb: Sandbox = factory(task_id)
         return sb
     s = _settings(request)
+    sandbox_http = getattr(request.app.state, "sandbox_http", None) or request.app.state.http
     return Sandbox(
         task_id,
         s.sandbox_image,
         manager_url=s.sandbox_manager_url,
         token=s.sandbox_token.get_secret_value(),
-        http=request.app.state.http,
+        http=sandbox_http,
     )
 
 
@@ -118,11 +129,12 @@ def _browser_for(request: Request, task_id: UUID) -> BrowserClient:
         br: BrowserClient = factory(task_id)
         return br
     s = _settings(request)
+    sandbox_http = getattr(request.app.state, "sandbox_http", None) or request.app.state.http
     return BrowserClient(
         task_id,
         manager_url=s.sandbox_manager_url,
         token=s.sandbox_token.get_secret_value(),
-        http=request.app.state.http,
+        http=sandbox_http,
         trusted_domains=s.browser_trusted_domains,
     )
 
@@ -509,11 +521,6 @@ def _safe_content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(clean)}"
 
 
-def _write_screen_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-
-
 @router.get("/v1/artifacts/{artifact_id}/download")
 async def download_artifact(
     artifact_id: UUID,
@@ -535,11 +542,12 @@ async def download_artifact(
         _raise_http(exc)
         raise AssertionError("unreachable") from exc
 
-    path = artifacts_store.open_path(settings.data_dir, art)
-    if not await asyncio.to_thread(path.is_file):
-        raise HTTPException(status_code=404, detail="Artifact file missing")
-    return FileResponse(
-        path=path,
+    try:
+        raw = await _blob_store(request).get(artifacts_store.artifact_key(art.id))
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail="Artifact file missing") from exc
+    return Response(
+        content=raw,
         media_type=art.mime,
         headers={
             "Content-Disposition": _safe_content_disposition(art.name),
@@ -554,17 +562,21 @@ async def get_screen(
     task_id: UUID,
     request: Request,
     user: User = Depends(current_user),  # noqa: B008
-) -> FileResponse:
+) -> Response:
     try:
         async with user_tx(_api_pool(request), user.id) as conn:
             await tasks_store.get(conn, task_id, user_id=user.id)
     except Exception as exc:
         _raise_http(exc)
-    path = _settings(request).data_dir / str(task_id) / "screen.jpg"
-    if not await asyncio.to_thread(path.is_file):
-        raise HTTPException(status_code=404, detail="No browser screenshot available")
-    return FileResponse(
-        path=path,
+    try:
+        raw = await _blob_store(request).get(artifacts_store.screen_key(task_id))
+    except NotFound as exc:
+        legacy_path = _settings(request).data_dir / str(task_id) / "screen.jpg"
+        if not await asyncio.to_thread(legacy_path.is_file):
+            raise HTTPException(status_code=404, detail="No browser screenshot available") from exc
+        raw = await asyncio.to_thread(legacy_path.read_bytes)
+    return Response(
+        content=raw,
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
@@ -621,8 +633,11 @@ async def browser_input(
             raise SandboxError(str(res["error"]))
         try:
             jpeg = await browser.screenshot()
-            screen_path = _settings(request).data_dir / str(task_id) / "screen.jpg"
-            await asyncio.to_thread(_write_screen_bytes, screen_path, jpeg)
+            await _blob_store(request).put(
+                artifacts_store.screen_key(task_id),
+                jpeg,
+                content_type="image/jpeg",
+            )
         except SandboxError:
             pass
         return {"ok": True}
@@ -706,7 +721,12 @@ async def delete_me(
     response: Response,
     user: User = Depends(current_user),  # noqa: B008
 ) -> dict[str, bool]:
-    await users_store.delete_account(_api_pool(request), _settings(request).data_dir, user.id)
+    await users_store.delete_account(
+        _api_pool(request),
+        _settings(request).data_dir,
+        user.id,
+        blob_store=_blob_store(request),
+    )
     response.delete_cookie(SESSION_COOKIE)
     return {"deleted": True}
 

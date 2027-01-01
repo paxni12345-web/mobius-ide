@@ -21,6 +21,7 @@ interface Props {
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onTakeoverChange: (enabled: boolean) => void;
+  onQuickOpen?: () => void;
 }
 
 export function EditorTabs({
@@ -34,6 +35,7 @@ export function EditorTabs({
   onSelectTab,
   onCloseTab,
   onTakeoverChange,
+  onQuickOpen,
 }: Props) {
   const active = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
@@ -44,28 +46,44 @@ export function EditorTabs({
           <div
             key={tab.id}
             className={`tab ${active?.id === tab.id ? "active" : ""}`}
-            style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+            style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}
             onClick={() => onSelectTab(tab.id)}
           >
             <span>{tab.title}</span>
             {tab.kind !== "browser" && (
-              <span
+              <button
+                type="button"
+                className="tab-close"
+                aria-label={`ปิดแท็บ ${tab.title}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onCloseTab(tab.id);
                 }}
-                style={{ opacity: 0.6 }}
               >
                 ×
-              </span>
+              </button>
             )}
           </div>
         ))}
       </div>
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
         {!taskId || !active ? (
-          <div style={{ padding: 24, color: "var(--muted)" }}>
-            เปิดไฟล์จาก Explorer (หรือกด Ctrl+P) เพื่อแก้ไขโค้ดและดูตัวอย่าง
+          <div
+            style={{
+              padding: 24,
+              color: "var(--muted)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 12,
+            }}
+          >
+            <div>เปิดไฟล์จาก Explorer (หรือกดปุ่มด้านล่าง / Ctrl+P) เพื่อแก้ไขโค้ดและดูตัวอย่าง</div>
+            {onQuickOpen && (
+              <button type="button" onClick={onQuickOpen}>
+                📂 เปิดไฟล์ (Ctrl+P)
+              </button>
+            )}
           </div>
         ) : active.kind === "browser" ? (
           <BrowserView
