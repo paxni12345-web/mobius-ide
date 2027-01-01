@@ -131,53 +131,22 @@ sudo nerdctl build -f docker/browser.Dockerfile -t mobius-browser:1 .
 
 ---
 
-## 6. ติดตั้ง `mobius-sandbox-manager` ด้วย `systemd`
+## 6. ติดตั้ง `mobius-sandbox-manager` ด้วย `systemd` (Host เท่านั้น)
 
-สร้าง `/etc/mobius/sandbox.env` (chmod `600`):
+> เหตุผลที่ต้องรันบน host ด้วย `systemd` แทนการรันใน container: `nerdctl` เป็น fat client ที่ทำ `mount()` ไฟล์ snapshot ของ containerd โดยตรง การรัน `nerdctl run` ภายใน container ที่ไม่ได้ privileged จะล้มเหลวด้วย `operation not permitted`
+
+คัดลอก template [deploy/sandbox.env.example](sandbox.env.example) ไปที่ `/etc/mobius/sandbox.env` (chmod `600`) แล้วแก้ค่าให้ตรงโหมดที่ใช้งาน:
+- **โหมดเครื่องเดียว (`docker-compose.yml`)**: ตั้ง `MOBIUS_SANDBOX_BIND_HOST=172.17.0.1` (Docker bridge gateway เพื่อให้ `api`/`worker` เรียกผ่าน `sandbox-manager:host-gateway`) และปล่อย TLS ว่างได้
+- **โหมดแยกเครื่อง (`deploy/compose.app.yml`)**: ตั้ง `MOBIUS_SANDBOX_BIND_HOST=10.10.0.20` (Private / WireGuard IP) พร้อมกำหนด `MOBIUS_SANDBOX_TLS_CERT`, `MOBIUS_SANDBOX_TLS_KEY`, `MOBIUS_SANDBOX_TLS_CA`
 
 ```bash
-MOBIUS_SANDBOX_TOKEN=CHANGE_ME_MATCH_APP_SERVER
-MOBIUS_SANDBOX_IMAGE=mobius-sandbox:1
-MOBIUS_BROWSER_IMAGE=mobius-browser:1
-MOBIUS_SANDBOX_NETWORK=mobius-box
-MOBIUS_BROWSER_NETWORK=mobius-egress
-MOBIUS_KATA_RUNTIME=io.containerd.kata.v2
-MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
-MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
-MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
-MOBIUS_WORKSPACE_QUOTA_BYTES=2147483648
-MOBIUS_DAILY_EGRESS_BYTES_CAP=2147483648
-MOBIUS_CPU_LIMIT=2.0
-MOBIUS_CPU_SUSTAINED_SECONDS=600
-MOBIUS_CPU_HIGH_THRESHOLD_PERCENT=95.0
-MOBIUS_IDLE_VM_SECONDS=900
-MOBIUS_VOLUME_RETENTION_DAYS=30
-MOBIUS_SANDBOX_TLS_CERT=/etc/mobius/certs/sandbox-server.crt
-MOBIUS_SANDBOX_TLS_KEY=/etc/mobius/certs/sandbox-server.key
-MOBIUS_SANDBOX_TLS_CA=/etc/mobius/certs/sandbox-ca.crt
-MOBIUS_METADATA_CHECK_IP=169.254.169.254
-MOBIUS_INTERNAL_CHECK_HOST=172.30.0.1
-```
+sudo mkdir -p /etc/mobius /var/lib/mobius
+sudo cp /opt/mobius/deploy/sandbox.env.example /etc/mobius/sandbox.env
+sudo chmod 600 /etc/mobius/sandbox.env
+sudo nano /etc/mobius/sandbox.env
 
-สร้าง `/etc/systemd/system/mobius-sandbox-manager.service`:
-
-```ini
-[Unit]
-Description=Möbius.ide Sandbox Manager (Kata + containerd)
-After=network-online.target containerd.service nftables.service
-Requires=containerd.service
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/mobius
-EnvironmentFile=/etc/mobius/sandbox.env
-ExecStart=/opt/mobius/.venv/bin/python3 -m mobius.sandbox.manager
-Restart=always
-RestartSec=5
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
+# ติดตั้ง systemd unit จาก repo
+sudo cp /opt/mobius/deploy/mobius-sandbox-manager.service /etc/systemd/system/mobius-sandbox-manager.service
 ```
 
 เปิดใช้งานและตรวจสอบ preflight (ต้องผ่านทั้ง Kata test และ firewall block metadata/internal):
@@ -187,8 +156,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mobius-sandbox-manager
 sudo journalctl -u mobius-sandbox-manager -n 50 --no-pager
 
-# ทดสอบจาก App Server (ต้องได้ {"status":"ok"} ผ่าน TLS + CA)
+# โหมดแยกเครื่อง (ต้องได้ {"status":"ok"} ผ่าน TLS + CA)
 curl --cacert deploy/certs/sandbox-ca.crt https://10.10.0.20:8080/healthz
+# โหมดเครื่องเดียว
+curl -fsS http://172.17.0.1:8080/healthz
 ```
 
 ---

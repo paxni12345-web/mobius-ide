@@ -1,0 +1,20 @@
+[Unit]
+Description=Möbius.ide Sandbox Manager (nerdctl + Kata Containers)
+After=network-online.target containerd.service nftables.service
+Wants=network-online.target
+Requires=containerd.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mobius
+EnvironmentFile=/etc/mobius/sandbox.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=CONTAINERD_ADDRESS=/run/containerd/containerd.sock
+Environment=CONTAINERD_NAMESPACE=default
+Environment=CNI_PATH=/opt/cni/bin
+ExecStart=/opt/mobius/.venv/bin/python3 -m mobius.sandbox.manager
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

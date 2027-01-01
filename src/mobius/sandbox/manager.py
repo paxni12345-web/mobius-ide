@@ -445,7 +445,7 @@ async def kata_preflight(
         "-r",
     ]
     run_fn: RunnerFn = runner if runner is not None else _run_capped_subprocess
-    res: ExecResponse = await run_fn(argv, timeout_s=30, stdin_bytes=None)
+    res: ExecResponse = await run_fn(argv, timeout_s=60, stdin_bytes=None)
 
     if res.exit_code != 0 or res.timed_out:
         detail = res.stderr.strip() or res.stdout.strip()
@@ -495,7 +495,7 @@ async def network_preflight(
             probe_code,
         ]
         run_fn: RunnerFn = runner if runner is not None else _run_capped_subprocess
-        res: ExecResponse = await run_fn(argv, timeout_s=30, stdin_bytes=None)
+        res: ExecResponse = await run_fn(argv, timeout_s=60, stdin_bytes=None)
 
         if res.exit_code != 0 or "OK" not in res.stdout:
             raise SandboxError(
@@ -636,6 +636,24 @@ class RuntimeController:
             )
             if fallback.exit_code != 0:
                 raise SandboxError(f"Failed to create volume {vol}: {fallback.stderr.strip()}")
+        insp: ExecResponse = await self._runner(
+            [DEFAULT_RUNTIME_BIN, "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
+            timeout_s=10,
+            stdin_bytes=None,
+        )
+        if insp.exit_code == 0:
+            mp = insp.stdout.strip()
+            if mp:
+                def _fix_perms(path_str: str) -> None:
+                    p = Path(path_str)
+                    if p.is_dir():
+                        os.chown(p, 1000, 1000)
+                        os.chmod(p, 0o700)
+
+                try:
+                    await asyncio.to_thread(_fix_perms, mp)
+                except OSError as exc:
+                    logger.warning("Failed setting ownership on volume %s (%s): %s", vol, mp, exc)
         await self._touch_volume(vol)
 
     async def check_workspace_quota(self, task_id: UUID) -> int:
@@ -1024,8 +1042,8 @@ def main() -> None:
     app = create_manager_app(settings, run_preflight=True)
     uvicorn.run(
         app,
-        host="0.0.0.0",
-        port=8080,
+        host=settings.sandbox_bind_host,
+        port=settings.sandbox_bind_port,
         ssl_certfile=settings.sandbox_tls_cert or None,
         ssl_keyfile=settings.sandbox_tls_key or None,
     )

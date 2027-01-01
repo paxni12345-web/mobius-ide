@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     daily_credit_cap: int = 100000
 
     # Sandbox manager runtime, retention, quotas, and CPU guard (specs 20, 23)
+    sandbox_bind_host: str = "127.0.0.1"
+    sandbox_bind_port: int = 8080
     sandbox_network: str = "mobius-box"
     browser_network: str = "mobius-egress"
     kata_runtime: str = "io.containerd.kata.v2"

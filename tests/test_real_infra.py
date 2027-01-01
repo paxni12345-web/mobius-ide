@@ -11,8 +11,9 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
-import tempfile
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -31,24 +32,10 @@ from tests.conftest import make_settings
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_REASON = "Real Docker infrastructure tests run when MOBIUS_RUN_REAL_INFRA=1"
 
-
-def _docker_available() -> bool:
-    if os.environ.get("MOBIUS_RUN_REAL_INFRA") != "1":
-        return False
-    if not shutil.which("docker"):
-        return False
-    return (
-        subprocess.run(
-            ["docker", "info"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        == 0
-    )
-
-
-pytestmark = pytest.mark.skipif(not _docker_available(), reason=SKIP_REASON)
+pytestmark = pytest.mark.skipif(
+    os.environ.get("MOBIUS_RUN_REAL_INFRA") != "1",
+    reason=SKIP_REASON,
+)
 
 
 def _run(
@@ -94,12 +81,30 @@ def _rm_networks(*names: str) -> None:
         _run(["docker", "network", "rm", name], check=False)
 
 
-def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> None:
-    """Item 1: Real sandbox-manager via docker compose has nerdctl & refuses missing /dev/kvm."""
-    _ensure_image("mobius-sandbox-manager:test", "docker/sandbox-manager.Dockerfile")
+def _has_host_gateway(extra_hosts: Any, hostname: str) -> bool:
+    if isinstance(extra_hosts, dict):
+        return extra_hosts.get(hostname) == "host-gateway"
+    if isinstance(extra_hosts, list):
+        return (
+            f"{hostname}:host-gateway" in extra_hosts
+            or f"{hostname}=host-gateway" in extra_hosts
+        )
+    return False
 
-    ver = _run(["docker", "run", "--rm", "mobius-sandbox-manager:test", "nerdctl", "--version"])
-    assert "nerdctl version" in ver.stdout
+
+def test_real_host_sandbox_manager_systemd_and_compose_host_gateway() -> None:
+    """Item 1: Host systemd sandbox-manager, compose host-gateway, no sockets, missing /dev/kvm."""
+    assert shutil.which("docker"), "docker binary is required when MOBIUS_RUN_REAL_INFRA=1"
+    _run(["docker", "info"], timeout=30)
+    _ensure_image("mobius-netprobe:test", "tests/netprobe.Dockerfile")
+
+    # Validate host systemd unit and env template.
+    unit_text = (ROOT / "deploy/mobius-sandbox-manager.service").read_text(encoding="utf-8")
+    assert "ExecStart=/opt/mobius/.venv/bin/python3 -m mobius.sandbox.manager" in unit_text
+    assert "Requires=containerd.service" in unit_text
+    assert "EnvironmentFile=/etc/mobius/sandbox.env" in unit_text
+    env_tmpl = (ROOT / "deploy/sandbox.env.example").read_text(encoding="utf-8")
+    assert "MOBIUS_SANDBOX_BIND_HOST=" in env_tmpl
 
     root_env = ROOT / ".env"
     created_root_env = False
@@ -108,31 +113,6 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
         created_root_env = True
 
     project_name = f"mobius-t-{uuid4().hex[:6]}"
-    override_fd, override_path = tempfile.mkstemp(suffix=".yml")
-    os.close(override_fd)
-    # Override drops /dev/kvm (absent in this VM) and starts uvicorn with run_preflight=False
-    # solely to prove real docker compose networking, nerdctl presence, healthz, and auth.
-    Path(override_path).write_text(
-        "\n".join(
-            [
-                "services:",
-                "  sandbox-manager:",
-                "    image: mobius-sandbox-manager:test",
-                "    devices: !reset []",
-                "    environment:",
-                "      MOBIUS_SANDBOX_TOKEN: real-test-tok",
-                '    command: ["python3", "-c", '
-                '"import uvicorn; from mobius.config import Settings; '
-                "from mobius.sandbox.manager import create_manager_app; "
-                "s = Settings(database_url='unused://', sandbox_token='real-test-tok'); "
-                "uvicorn.run(create_manager_app(s, run_preflight=False), "
-                'host=\'0.0.0.0\', port=8080)"]',
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-
     compose_base = [
         "docker",
         "compose",
@@ -140,36 +120,26 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
         project_name,
         "-f",
         str(ROOT / "docker-compose.yml"),
-        "-f",
-        override_path,
         "--env-file",
         str(root_env),
     ]
+    mgr_proc: subprocess.Popen[str] | None = None
     try:
-        comp_cfg = _run(
-            [
-                "docker",
-                "compose",
-                "-f",
-                str(ROOT / "docker-compose.yml"),
-                "--env-file",
-                str(root_env),
-                "config",
-                "--format",
-                "json",
-            ]
-        )
+        comp_cfg = _run([*compose_base, "config", "--format", "json"])
         cfg = json.loads(comp_cfg.stdout)
-        sm_cfg = cfg["services"]["sandbox-manager"]
-        assert sm_cfg["build"]["dockerfile"] == "docker/sandbox-manager.Dockerfile"
+        assert "sandbox-manager" not in cfg["services"]
         assert "ports" not in cfg["services"]["proxy"]
-        assert "ports" not in sm_cfg
-        assert "docker.sock" not in json.dumps(cfg["services"]["api"])
-        assert "containerd.sock" not in json.dumps(cfg["services"]["api"])
-        assert "docker.sock" not in json.dumps(cfg["services"]["worker"])
-        assert "containerd.sock" not in json.dumps(cfg["services"]["worker"])
+        for svc_name in ("api", "worker"):
+            svc = cfg["services"][svc_name]
+            svc_dump = json.dumps(svc)
+            assert _has_host_gateway(svc.get("extra_hosts"), "sandbox-manager"), svc
+            assert "docker.sock" not in svc_dump
+            assert "containerd.sock" not in svc_dump
+            assert "/dev/kvm" not in svc_dump
+        assert "mobius-box" not in cfg.get("networks", {})
+        assert "mobius-egress" not in cfg.get("networks", {})
 
-        # Real fail-closed check when /dev/kvm is absent (no fallback to runc).
+        # Real fail-closed check when /dev/kvm is absent (container has no /dev/kvm).
         fail_run = _run(
             [
                 "docker",
@@ -177,7 +147,7 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
                 "--rm",
                 "-e",
                 "MOBIUS_SANDBOX_TOKEN=real-test-tok",
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "python3",
                 "-m",
                 "mobius.sandbox.manager",
@@ -189,35 +159,42 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
         assert fail_run.returncode != 0
         assert "/dev/kvm" in combined and "missing" in combined
 
-        # Real containerd socket check via nerdctl inside the built image.
-        sock_info = _run(
+        # Real host sandbox-manager <-> Compose egress network host-gateway check.
+        gw_ip = _run(
             [
                 "docker",
-                "run",
-                "--rm",
-                "-v",
-                "/run/containerd/containerd.sock:/run/containerd/containerd.sock",
-                "mobius-sandbox-manager:test",
-                "nerdctl",
-                "--address",
-                "/run/containerd/containerd.sock",
-                "version",
-            ],
-            check=False,
-            timeout=30,
+                "network",
+                "inspect",
+                "bridge",
+                "-f",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ]
+        ).stdout.strip()
+        assert gw_ip, "Docker bridge gateway IP is empty"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((gw_ip, 0))
+            port = int(sock.getsockname()[1])
+
+        mgr_code = (
+            "import uvicorn\n"
+            "from mobius.config import Settings\n"
+            "from mobius.sandbox.manager import create_manager_app\n"
+            "s = Settings(database_url='unused://', sandbox_token='real-test-tok')\n"
+            "uvicorn.run(create_manager_app(s, run_preflight=False), "
+            f"host={gw_ip!r}, port={port})\n"
         )
-        assert sock_info.returncode == 0
-        assert "Server:" in sock_info.stdout or "Version:" in sock_info.stdout
-
-        # Real docker compose up on the compose internal network.
-        _run([*compose_base, "up", "-d", "--no-build", "sandbox-manager"])
-        exec_ver = _run([*compose_base, "exec", "-T", "sandbox-manager", "nerdctl", "--version"])
-        assert "nerdctl version" in exec_ver.stdout
-
-        internal_net = f"{project_name}_internal"
+        mgr_proc = subprocess.Popen(
+            [sys.executable, "-c", mgr_code],
+            env={**os.environ, "MOBIUS_SANDBOX_TOKEN": "real-test-tok"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _run([*compose_base, "up", "-d", "proxy"])
+        egress_net = f"{project_name}_egress"
         probe_py = (
             "import time, httpx\n"
-            "base = 'http://sandbox-manager:8080'\n"
+            f"base = 'http://sandbox-manager:{port}'\n"
             "for _ in range(30):\n"
             "  try:\n"
             "    r = httpx.get(base + '/healthz', timeout=2.0)\n"
@@ -226,12 +203,12 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
             "  except Exception:\n"
             "    time.sleep(0.5)\n"
             "else:\n"
-            "  raise SystemExit('manager did not become healthy')\n"
+            "  raise SystemExit('host manager did not answer via host-gateway')\n"
             "assert r.json() == {'status': 'ok'}\n"
             "target = base + '/box/00000000-0000-0000-0000-000000000001/sandbox/ensure'\n"
             "unauth = httpx.post(target, timeout=2.0)\n"
             "assert unauth.status_code == 401, unauth.status_code\n"
-            "print('COMPOSE_MGR_OK')\n"
+            "print('HOST_MGR_GATEWAY_OK')\n"
         )
         probe = _run(
             [
@@ -239,24 +216,32 @@ def test_real_sandbox_manager_image_has_nerdctl_and_refuses_missing_kvm() -> Non
                 "run",
                 "--rm",
                 "--network",
-                internal_net,
-                "mobius-sandbox-manager:test",
+                egress_net,
+                "--add-host",
+                "sandbox-manager:host-gateway",
+                "mobius-netprobe:test",
                 "python3",
                 "-c",
                 probe_py,
             ]
         )
-        assert "COMPOSE_MGR_OK" in probe.stdout
+        assert "HOST_MGR_GATEWAY_OK" in probe.stdout
     finally:
+        if mgr_proc is not None and mgr_proc.poll() is None:
+            mgr_proc.terminate()
+            try:
+                mgr_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                mgr_proc.kill()
+                mgr_proc.wait(timeout=5)
         _run([*compose_base, "down", "-v", "--remove-orphans"], check=False)
-        Path(override_path).unlink(missing_ok=True)
         if created_root_env:
             root_env.unlink(missing_ok=True)
 
 
 def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
     """Item 2: Real Squid + real web_fetch + real Playwright BrowserDaemon with zero host ports."""
-    _ensure_image("mobius-sandbox-manager:test", "docker/sandbox-manager.Dockerfile")
+    _ensure_image("mobius-netprobe:test", "tests/netprobe.Dockerfile")
     _ensure_image("mobius-browser:test", "docker/browser.Dockerfile")
 
     sfx = uuid4().hex[:6]
@@ -306,7 +291,7 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
                 "--rm",
                 "--network",
                 n_app,
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "python3",
                 "-c",
                 (
@@ -363,7 +348,7 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
                 "--network",
                 n_app,
                 *ca_args,
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "python3",
                 "-c",
                 app_check,
@@ -387,7 +372,7 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
                 "--network",
                 n_peer,
                 *ca_args,
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "python3",
                 "-c",
                 peer_check,
@@ -410,7 +395,7 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
                 "--network",
                 n_unauth,
                 *ca_args,
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "python3",
                 "-c",
                 unauth_check,
@@ -495,9 +480,13 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
             check=False,
             timeout=60,
         )
-        if ctl_https.returncode == 0:
+        if not has_vm_mitm_ca:
+            assert ctl_https.returncode == 0, ctl_https.stdout + ctl_https.stderr
             snap_https = json.loads(ctl_https.stdout)
-            if "error" in snap_https and has_vm_mitm_ca:
+            assert "Example Domain" in snap_https.get("title", ""), snap_https
+        elif ctl_https.returncode == 0:
+            snap_https = json.loads(ctl_https.stdout)
+            if "error" in snap_https:
                 assert "ERR_CERT_AUTHORITY_INVALID" in str(snap_https["error"]), snap_https
             elif "title" in snap_https:
                 assert "Example Domain" in snap_https["title"], snap_https
@@ -526,7 +515,7 @@ def test_real_squid_proxy_single_and_split_machine_and_browser_daemon() -> None:
 
 def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) -> None:
     """Items 4 & 6: Real routed Docker networks + real nftables + real listening TCP servers."""
-    _ensure_image("mobius-sandbox-manager:test", "docker/sandbox-manager.Dockerfile")
+    _ensure_image("mobius-netprobe:test", "tests/netprobe.Dockerfile")
 
     # Also verify network_preflight() directly with a real _CanaryListener on 127.0.0.1 and
     # a real python3 subprocess (zero mocks): unblocked live canary MUST raise SandboxError LEAK.
@@ -606,7 +595,7 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
                 "172.30.0.100",
                 "-v",
                 f"{ROOT / 'docker/nftables.conf'}:/etc/nftables.mobius.conf:ro",
-                "mobius-sandbox-manager:test",
+                "mobius-netprobe:test",
                 "sleep",
                 "infinity",
             ]
@@ -639,7 +628,7 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
                     net,
                     "--ip",
                     ip,
-                    "mobius-sandbox-manager:test",
+                    "mobius-netprobe:test",
                     "sleep",
                     "infinity",
                 ]

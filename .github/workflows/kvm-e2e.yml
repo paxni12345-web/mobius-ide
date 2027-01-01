@@ -1,0 +1,369 @@
+name: KVM Kata Sandbox E2E
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: mobius-kvm-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kvm-sandbox-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NERDCTL_VERSION: "2.0.3"
+      KATA_VERSION: "3.15.0"
+      MOBIUS_SANDBOX_TOKEN: "ci-kvm-e2e-token"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check /dev/kvm, CPU virtualization, and systemd
+        run: |
+          set -euo pipefail
+          uname -a
+          ls -la /dev/kvm
+          grep -m2 -E 'vmx|svm' /proc/cpuinfo || true
+          systemctl is-system-running || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpu-checker nftables jq curl ca-certificates xz-utils python3-venv
+          sudo kvm-ok
+
+      - name: Install nerdctl, CNI plugins, and Kata Containers
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nerdctl-dl
+          curl -fsSL "https://github.com/containerd/nerdctl/releases/download/v${NERDCTL_VERSION}/nerdctl-full-${NERDCTL_VERSION}-linux-amd64.tar.gz" \
+            -o /tmp/nerdctl-dl/nerdctl-full.tar.gz
+          tar -C /tmp/nerdctl-dl -xzf /tmp/nerdctl-dl/nerdctl-full.tar.gz bin/nerdctl libexec/cni
+          sudo install -m 0755 /tmp/nerdctl-dl/bin/nerdctl /usr/local/bin/nerdctl
+          sudo mkdir -p /opt/cni/bin
+          sudo cp -a /tmp/nerdctl-dl/libexec/cni/. /opt/cni/bin/
+          rm -rf /tmp/nerdctl-dl
+          sudo nerdctl --address /run/containerd/containerd.sock version
+
+          curl -fsSL "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VERSION}/kata-static-${KATA_VERSION}-amd64.tar.xz" \
+            -o /tmp/kata-static.tar.xz
+          sudo tar -C / -xJf /tmp/kata-static.tar.xz
+          rm -f /tmp/kata-static.tar.xz
+          sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+          sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/bin/containerd-shim-kata-v2
+          sudo ln -sf /opt/kata/bin/kata-runtime /usr/local/bin/kata-runtime
+          sudo modprobe vhost_vsock || true
+          sudo modprobe vhost_net || true
+          sudo /opt/kata/bin/kata-runtime --version
+          sudo /opt/kata/bin/kata-runtime check || true
+          sudo systemctl restart containerd
+          sudo systemctl is-active containerd
+
+      - name: Build mobius-sandbox:1, load into containerd, and verify Kata VM boot
+        run: |
+          set -euo pipefail
+          docker build -f docker/sandbox.Dockerfile -t mobius-sandbox:1 .
+          docker save mobius-sandbox:1 | sudo nerdctl --address /run/containerd/containerd.sock load
+          HOST_KERNEL="$(uname -r)"
+          KATA_KERNEL="$(sudo nerdctl --address /run/containerd/containerd.sock run --rm --runtime io.containerd.kata.v2 --network none mobius-sandbox:1 uname -r)"
+          echo "HOST_KERNEL=${HOST_KERNEL}"
+          echo "KATA_KERNEL=${KATA_KERNEL}"
+          test -n "${KATA_KERNEL}"
+          test "${KATA_KERNEL}" != "${HOST_KERNEL}"
+
+      - name: Configure mobius-box CNI network and nftables firewall
+        run: |
+          set -euo pipefail
+          sudo nerdctl --address /run/containerd/containerd.sock network create \
+            --driver bridge \
+            --subnet 172.30.0.0/24 \
+            --opt com.docker.network.bridge.enable_icc=false \
+            mobius-box
+          sudo nft -f docker/nftables.conf
+          sudo nft list ruleset
+
+      - name: Install and start mobius-sandbox-manager.service on host via systemd
+        run: |
+          set -euo pipefail
+          GW_IP="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
+          echo "GW_IP=${GW_IP}" >> "$GITHUB_ENV"
+          echo "Docker bridge gateway: ${GW_IP}"
+
+          sudo rm -rf /opt/mobius
+          sudo cp -a "$GITHUB_WORKSPACE" /opt/mobius
+          sudo python3.12 -m venv /opt/mobius/.venv
+          sudo /opt/mobius/.venv/bin/pip install --no-cache-dir /opt/mobius
+
+          sudo mkdir -p /etc/mobius /var/lib/mobius
+          sudo tee /etc/mobius/sandbox.env >/dev/null <<EOF
+          MOBIUS_SANDBOX_BIND_HOST=${GW_IP}
+          MOBIUS_SANDBOX_BIND_PORT=8080
+          MOBIUS_DATABASE_URL=unused://
+          MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}
+          MOBIUS_SANDBOX_IMAGE=mobius-sandbox:1
+          MOBIUS_BROWSER_IMAGE=mobius-browser:1
+          MOBIUS_SANDBOX_NETWORK=mobius-box
+          MOBIUS_BROWSER_NETWORK=mobius-egress
+          MOBIUS_KATA_RUNTIME=io.containerd.kata.v2
+          MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
+          MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
+          MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
+          MOBIUS_INTERNAL_CHECK_HOST=172.30.0.1
+          MOBIUS_METADATA_CHECK_IP=169.254.169.254
+          EOF
+          sudo chmod 600 /etc/mobius/sandbox.env
+
+          sudo cp /opt/mobius/deploy/mobius-sandbox-manager.service /etc/systemd/system/mobius-sandbox-manager.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now mobius-sandbox-manager
+
+          for i in $(seq 1 90); do
+            if curl -fsS "http://${GW_IP}:8080/healthz"; then
+              echo ""
+              echo "mobius-sandbox-manager is healthy (kata_preflight + network_preflight PASSED)"
+              break
+            fi
+            state="$(systemctl is-active mobius-sandbox-manager || true)"
+            if [ "$state" = "failed" ]; then
+              echo "mobius-sandbox-manager entered failed state" >&2
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "http://${GW_IP}:8080/healthz"
+          echo ""
+          sudo systemctl status mobius-sandbox-manager --no-pager
+          sudo journalctl -u mobius-sandbox-manager --no-pager
+
+      - name: Start docker compose stack and run real agent shell_exec inside Kata sandbox
+        run: |
+          set -euo pipefail
+          echo "NOTE: Using a local deterministic OpenAI-compatible HTTP driver on ${GW_IP}:18081"
+          echo "      because no real LLM API key is configured in CI. docker compose, api, worker,"
+          echo "      Runner, shell_exec, Sandbox, systemd mobius-sandbox-manager, nerdctl, nftables,"
+          echo "      and the Kata microVM are 100% REAL."
+
+          cat <<'PYEOF' > /tmp/ci_llm_driver.py
+          import json
+          import os
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          HOST = os.environ["GW_IP"]
+          PORT = 18081
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  body = json.loads(self.rfile.read(length).decode("utf-8"))
+                  msgs = body.get("messages", [])
+                  sys_text = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+                  has_tool = any(m.get("role") == "tool" for m in msgs)
+
+                  if "independent verifier" in sys_text:
+                      payload = {
+                          "choices": [{
+                              "finish_reason": "stop",
+                              "message": {
+                                  "role": "assistant",
+                                  "content": json.dumps({"passed": True, "problems": []}),
+                              },
+                          }],
+                          "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                      }
+                  elif not has_tool:
+                      cmd = (
+                          "uname -a && id && pwd && "
+                          "echo KATA_SANDBOX_PROOF_$(uname -r) > /workspace/proof.txt && "
+                          "cat /workspace/proof.txt && ls -la /workspace"
+                      )
+                      payload = {
+                          "choices": [{
+                              "finish_reason": "tool_calls",
+                              "message": {
+                                  "role": "assistant",
+                                  "content": None,
+                                  "tool_calls": [{
+                                      "id": "call_shell_1",
+                                      "type": "function",
+                                      "function": {
+                                          "name": "shell_exec",
+                                          "arguments": json.dumps({"command": cmd}),
+                                      },
+                                  }],
+                              },
+                          }],
+                          "usage": {"prompt_tokens": 40, "completion_tokens": 25},
+                      }
+                  else:
+                      tool_out = ""
+                      for m in reversed(msgs):
+                          if m.get("role") == "tool":
+                              tool_out = str(m.get("content", ""))
+                              break
+                      payload = {
+                          "choices": [{
+                              "finish_reason": "tool_calls",
+                              "message": {
+                                  "role": "assistant",
+                                  "content": None,
+                                  "tool_calls": [{
+                                      "id": "call_finish_1",
+                                      "type": "function",
+                                      "function": {
+                                          "name": "finish",
+                                          "arguments": json.dumps({
+                                              "summary": f"Executed in Kata sandbox:\n{tool_out[:500]}",
+                                              "checks": [
+                                                  "test -f /workspace/proof.txt && grep -q KATA_SANDBOX_PROOF_ /workspace/proof.txt"
+                                              ],
+                                          }),
+                                      },
+                                  }],
+                              },
+                          }],
+                          "usage": {"prompt_tokens": 50, "completion_tokens": 30},
+                      }
+
+                  raw = json.dumps(payload).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+
+              def log_message(self, fmt, *args):
+                  print(f"[ci-llm-driver] {fmt % args}", flush=True)
+
+          ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+          PYEOF
+
+          GW_IP="${GW_IP}" nohup python3 /tmp/ci_llm_driver.py > /tmp/ci_llm_driver.log 2>&1 &
+          echo $! > /tmp/ci_llm_driver.pid
+          sleep 1
+
+          cat <<EOF > .env
+          MOBIUS_DATABASE_URL=postgresql://postgres:postgres@postgres:5432/mobius
+          MOBIUS_PRIMARY_PROVIDER=openai
+          MOBIUS_FALLBACK_PROVIDER=
+          MOBIUS_OPENAI_API_KEY=ci-local-driver-key
+          MOBIUS_OPENAI_MODEL=gpt-4o-mini
+          MOBIUS_OPENAI_BASE_URL=http://sandbox-manager:18081/v1
+          MOBIUS_MODEL_PRICES={"gpt-4o-mini": {"input_per_1k": 1, "output_per_1k": 1}}
+          MOBIUS_SANDBOX_MANAGER_URL=http://sandbox-manager:8080
+          MOBIUS_SANDBOX_TOKEN=${MOBIUS_SANDBOX_TOKEN}
+          MOBIUS_EGRESS_PROXY=http://proxy:3128
+          MOBIUS_PUBLIC_URL=https://mobius.example.com
+          MOBIUS_SESSION_SECRET=ci-session-secret-0123456789abcdef
+          EOF
+
+          docker compose up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/healthz; then
+              echo ""
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8000/healthz
+          echo ""
+          docker compose ps
+
+          RAW_TOKEN="ci-e2e-session-token-0123456789"
+          TOKEN_HASH="$(printf '%s' "$RAW_TOKEN" | sha256sum | awk '{print $1}')"
+          USER_ID="00000000-0000-0000-0000-000000000042"
+          docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d mobius <<SQL
+          INSERT INTO users (id, google_sub, email, role, disabled)
+          VALUES ('${USER_ID}', 'ci-kvm-sub', 'ci-kvm@mobius.local', 'user', false)
+          ON CONFLICT (id) DO NOTHING;
+          INSERT INTO balances (user_id, credits)
+          VALUES ('${USER_ID}', 10000)
+          ON CONFLICT (user_id) DO UPDATE SET credits = 10000;
+          INSERT INTO sessions (token_hash, user_id, expires_at)
+          VALUES ('${TOKEN_HASH}', '${USER_ID}', now() + interval '1 day')
+          ON CONFLICT (token_hash) DO NOTHING;
+          SQL
+
+          TASK_JSON="$(curl -fsS -X POST http://127.0.0.1:8000/v1/tasks \
+            -H 'Content-Type: application/json' \
+            -H 'Origin: https://mobius.example.com' \
+            -H "Cookie: mobius_session=${RAW_TOKEN}" \
+            -d '{"goal":"Run uname -a, id, pwd and write proof file inside real Kata sandbox"}')"
+          echo "Created task: ${TASK_JSON}"
+          TASK_ID="$(printf '%s' "$TASK_JSON" | jq -r '.id')"
+          echo "TASK_ID=${TASK_ID}"
+
+          STATUS=""
+          for i in $(seq 1 90); do
+            CUR_JSON="$(curl -fsS "http://127.0.0.1:8000/v1/tasks/${TASK_ID}" \
+              -H "Cookie: mobius_session=${RAW_TOKEN}")"
+            STATUS="$(printf '%s' "$CUR_JSON" | jq -r '.status')"
+            echo "poll ${i}: status=${STATUS}"
+            if [ "${STATUS^^}" = "DONE" ] || [ "${STATUS^^}" = "FAILED" ] || [ "${STATUS^^}" = "CANCELLED" ]; then
+              echo "Final task JSON: ${CUR_JSON}"
+              break
+            fi
+            sleep 2
+          done
+
+          echo "=== POSTGRES EVENTS ==="
+          EVENTS_JSON="$(docker compose exec -T postgres psql -t -A -U postgres -d mobius \
+            -c "SELECT coalesce(json_agg(e ORDER BY seq), '[]'::json) FROM (SELECT seq, type, payload FROM events WHERE task_id = '${TASK_ID}') e;")"
+          echo "${EVENTS_JSON}" | jq .
+
+          echo "=== NERDCTL CONTAINERS ==="
+          sudo nerdctl --address /run/containerd/containerd.sock ps -a
+
+          echo "=== COMPOSE LOGS (api, worker) ==="
+          docker compose logs --no-color api worker
+
+          echo "=== ASSERTIONS ==="
+          HOST_KERNEL="$(uname -r)"
+          TASK_STATUS="${STATUS}" EVENTS_JSON="${EVENTS_JSON}" TASK_ID="${TASK_ID}" HOST_KERNEL="${HOST_KERNEL}" python3 - <<'PYCHECK'
+          import json, os, re
+
+          status = os.environ["TASK_STATUS"].upper()
+          assert status == "DONE", f"Expected task DONE, got {status}"
+
+          events = json.loads(os.environ["EVENTS_JSON"])
+          tool_results = [
+              e for e in events
+              if e.get("type") == "tool_result"
+              or "KATA_SANDBOX_PROOF_" in json.dumps(e.get("payload", {}))
+          ]
+          blob = json.dumps(tool_results)
+          assert "exit_code=0" in blob, f"Missing exit_code=0 in {blob}"
+          assert "uid=1000(mobius)" in blob, f"Missing uid=1000(mobius) in {blob}"
+          assert "/workspace" in blob, f"Missing /workspace in {blob}"
+          m = re.search(r"KATA_SANDBOX_PROOF_([A-Za-z0-9._+-]+)", blob)
+          assert m, f"Missing KATA_SANDBOX_PROOF_ marker in {blob}"
+          guest_kernel = m.group(1)
+          host_kernel = os.environ["HOST_KERNEL"]
+          print(f"HOST_KERNEL={host_kernel}")
+          print(f"GUEST_KERNEL={guest_kernel}")
+          assert guest_kernel != host_kernel, f"Guest kernel matched host ({guest_kernel})"
+          print("REAL_AGENT_KATA_E2E_PASSED")
+          PYCHECK
+          sudo nerdctl --address /run/containerd/containerd.sock ps -a | grep -F "mobius-${TASK_ID}"
+
+      - name: Diagnostics and cleanup
+        if: always()
+        run: |
+          echo "=== LLM DRIVER LOG ==="
+          cat /tmp/ci_llm_driver.log 2>/dev/null || true
+          if [ -f /tmp/ci_llm_driver.pid ]; then
+            kill "$(cat /tmp/ci_llm_driver.pid)" 2>/dev/null || true
+          fi
+          echo "=== SYSTEMD STATUS & JOURNAL ==="
+          sudo systemctl status mobius-sandbox-manager --no-pager || true
+          sudo journalctl -u mobius-sandbox-manager --no-pager || true
+          echo "=== DOCKER COMPOSE PS & LOGS ==="
+          docker compose ps || true
+          docker compose logs --no-color api worker || true
+          echo "=== NERDCTL PS -A ==="
+          sudo nerdctl --address /run/containerd/containerd.sock ps -a || true
+          echo "=== NFTABLES RULESET ==="
+          sudo nft list ruleset || true
+          echo "=== TEARDOWN ==="
+          docker compose down -v || true
+          rm -f .env
+          sudo systemctl stop mobius-sandbox-manager || true

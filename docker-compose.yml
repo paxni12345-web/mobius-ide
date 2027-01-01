@@ -1,3 +1,13 @@
+# Single-machine Docker Compose stack.
+# NOTE: `nerdctl` is a fat client whose container rootfs mount() fails with
+# "operation not permitted" inside unprivileged containers. Therefore
+# `sandbox-manager` runs directly on the Linux host via systemd
+# (see deploy/mobius-sandbox-manager.service and deploy/sandbox.env.example).
+# `api` and `worker` reach it via `sandbox-manager:host-gateway` and NEVER
+# mount docker.sock, containerd.sock, or /dev/kvm.
+# Host `nerdctl` CNI networks (`mobius-box` 172.30.0.0/24 and `mobius-egress`
+# 172.31.0.0/24) are managed outside Docker Compose to avoid subnet collisions.
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -19,8 +29,7 @@ services:
     image: ubuntu/squid:6.6-24.04_beta
     volumes:
       - ./docker/squid.conf:/etc/squid/squid.conf:ro
-    # NEVER publish host ports — accessible only from internal app (172.29.0.0/24)
-    # and browser (172.31.0.0/24) networks.
+    # NEVER publish host ports — accessible only from internal app network (172.29.0.0/24).
     healthcheck:
       test: ["CMD-SHELL", "squid -k check"]
       interval: 15s
@@ -29,37 +38,7 @@ services:
     networks:
       internal:
         ipv4_address: 172.29.0.2
-      mobius-egress:
-        ipv4_address: 172.31.0.2
       egress:
-
-  sandbox-manager:
-    build:
-      context: .
-      dockerfile: docker/sandbox-manager.Dockerfile
-    # ONLY sandbox-manager includes nerdctl and touches containerd / /dev/kvm (specs 05, 09, 20).
-    # It has NO internet access and exposes NO host ports.
-    command: ["python3", "-m", "mobius.sandbox.manager"]
-    env_file:
-      - .env
-    environment:
-      CONTAINERD_ADDRESS: /run/containerd/containerd.sock
-      CONTAINERD_NAMESPACE: default
-      MOBIUS_BROWSER_EGRESS_PROXY: http://172.31.0.2:3128
-      MOBIUS_SANDBOX_DATA_DIR: /var/lib/mobius
-    volumes:
-      - /run/containerd/containerd.sock:/run/containerd/containerd.sock
-      - mobius_sandbox_state:/var/lib/mobius
-    devices:
-      - /dev/kvm:/dev/kvm
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-    networks:
-      - internal
 
   api:
     build:
@@ -70,14 +49,14 @@ services:
       - .env
     ports:
       - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "sandbox-manager:host-gateway"
     volumes:
       - mobius_data:/data
     depends_on:
       postgres:
         condition: service_healthy
       proxy:
-        condition: service_started
-      sandbox-manager:
         condition: service_started
     networks:
       - internal
@@ -92,14 +71,14 @@ services:
       - .env
     environment:
       MOBIUS_EGRESS_PROXY: http://proxy:3128
+    extra_hosts:
+      - "sandbox-manager:host-gateway"
     volumes:
       - mobius_data:/data
     depends_on:
       postgres:
         condition: service_healthy
       proxy:
-        condition: service_started
-      sandbox-manager:
         condition: service_started
     networks:
       - internal
@@ -122,7 +101,6 @@ services:
 volumes:
   pgdata:
   mobius_data:
-  mobius_sandbox_state:
 
 networks:
   internal:
@@ -131,17 +109,3 @@ networks:
       config:
         - subnet: 172.29.0.0/24
   egress:
-  mobius-box:
-    driver: bridge
-    enable_ipv6: false
-    driver_opts:
-      com.docker.network.bridge.enable_icc: "false"
-    ipam:
-      config:
-        - subnet: 172.30.0.0/24
-  mobius-egress:
-    internal: true
-    enable_ipv6: false
-    ipam:
-      config:
-        - subnet: 172.31.0.0/24
