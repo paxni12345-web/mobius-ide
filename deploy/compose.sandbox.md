@@ -101,13 +101,14 @@ sudo nerdctl network create \
   --subnet 172.31.0.0/24 \
   mobius-egress
 
-# รัน Squid egress proxy ที่ 172.31.0.2:3128
+# รัน Squid egress proxy ที่ 172.31.0.2:3128 (เชื่อมทั้ง mobius-egress และ bridge ขาออก, ห้ามใส่ -p เปิดพอร์ตสาธารณะ)
 sudo nerdctl run -d --name mobius-proxy --restart unless-stopped \
   --network mobius-egress --ip 172.31.0.2 \
   -v /opt/mobius/docker/squid.conf:/etc/squid/squid.conf:ro \
   ubuntu/squid:6.6-24.04_beta
+sudo nerdctl network connect bridge mobius-proxy
 
-# โหลด firewall ตาม spec 23
+# โหลด firewall ตาม spec 23 (รวมกฎขากลับจาก proxy 172.31.0.2:3128)
 sudo nft -f /opt/mobius/docker/nftables.conf
 sudo systemctl enable nftables
 
@@ -142,6 +143,13 @@ MOBIUS_SANDBOX_NETWORK=mobius-box
 MOBIUS_BROWSER_NETWORK=mobius-egress
 MOBIUS_KATA_RUNTIME=io.containerd.kata.v2
 MOBIUS_EGRESS_PROXY=http://172.31.0.2:3128
+MOBIUS_BROWSER_EGRESS_PROXY=http://172.31.0.2:3128
+MOBIUS_SANDBOX_DATA_DIR=/var/lib/mobius
+MOBIUS_WORKSPACE_QUOTA_BYTES=2147483648
+MOBIUS_DAILY_EGRESS_BYTES_CAP=2147483648
+MOBIUS_CPU_LIMIT=2.0
+MOBIUS_CPU_SUSTAINED_SECONDS=600
+MOBIUS_CPU_HIGH_THRESHOLD_PERCENT=95.0
 MOBIUS_IDLE_VM_SECONDS=900
 MOBIUS_VOLUME_RETENTION_DAYS=30
 MOBIUS_SANDBOX_TLS_CERT=/etc/mobius/certs/sandbox-server.crt

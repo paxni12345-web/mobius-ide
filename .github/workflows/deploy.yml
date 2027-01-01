@@ -132,6 +132,7 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/mobius' }}
           MOBIUS_DOMAIN: ${{ vars.MOBIUS_DOMAIN }}
+          TARGET_TAG: ${{ inputs.image_tag || github.sha }}
           TARGET_IMAGE: ${{ inputs.image_tag && format('ghcr.io/{0}:{1}', github.repository, inputs.image_tag) || needs.build-push.outputs.image_ref }}
         run: |
           TARGET_IMAGE_LOWER="$(echo "${TARGET_IMAGE}" | tr '[:upper:]' '[:lower:]')"
@@ -142,9 +143,22 @@ jobs:
           ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" bash -se <<EOF
             set -euo pipefail
             cd "${DEPLOY_PATH}"
+            if ! git diff --quiet || ! git diff --cached --quiet; then
+              echo "Refusing deploy: tracked files have uncommitted changes" >&2
+              exit 1
+            fi
+            PREV_SHA="\$(git rev-parse HEAD)"
             PREV_IMAGE="\$(grep -E '^MOBIUS_IMAGE=' deploy/.env | cut -d= -f2- || true)"
-            git fetch origin main
-            git checkout --ff-only origin/main
+
+            git fetch --prune origin
+            git fetch origin "${TARGET_TAG}" || true
+            if git rev-parse --verify "${TARGET_TAG}^{commit}" >/dev/null 2>&1; then
+              TARGET_COMMIT="\$(git rev-parse "${TARGET_TAG}^{commit}")"
+            else
+              TARGET_COMMIT="\$(git rev-parse origin/main)"
+            fi
+            git checkout --detach "\${TARGET_COMMIT}"
+
             if grep -q '^MOBIUS_IMAGE=' deploy/.env; then
               sed -i "s|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=${TARGET_IMAGE_LOWER}|" deploy/.env
             else
@@ -152,18 +166,26 @@ jobs:
             fi
             docker compose -f deploy/compose.app.yml --env-file deploy/.env pull api worker
             docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans
+
             HEALTH_URL="https://${MOBIUS_DOMAIN}/healthz"
             for i in \$(seq 1 18); do
               if curl -fsS "\$HEALTH_URL" >/dev/null; then
-                echo "Healthy: \$HEALTH_URL"
+                echo "Healthy: \$HEALTH_URL (\${TARGET_COMMIT})"
                 exit 0
               fi
               sleep 5
             done
-            echo "Healthcheck failed for ${TARGET_IMAGE_LOWER}; rolling back to \${PREV_IMAGE}" >&2
+
+            echo "Healthcheck failed for ${TARGET_IMAGE_LOWER} (\${TARGET_COMMIT}); rolling back code to \${PREV_SHA} and image to \${PREV_IMAGE}" >&2
+            git checkout --detach "\${PREV_SHA}"
             if [ -n "\$PREV_IMAGE" ]; then
-              sed -i "s|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=\${PREV_IMAGE}|" deploy/.env
-              docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans
+              if grep -q '^MOBIUS_IMAGE=' deploy/.env; then
+                sed -i "s|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=\${PREV_IMAGE}|" deploy/.env
+              else
+                echo "MOBIUS_IMAGE=\${PREV_IMAGE}" >> deploy/.env
+              fi
+              docker compose -f deploy/compose.app.yml --env-file deploy/.env pull api worker || true
             fi
+            docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans
             exit 1
           EOF

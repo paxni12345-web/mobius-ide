@@ -75,7 +75,7 @@ class Runner:
         self._sandbox_factory = sandbox_factory
         self._browser_factory = browser_factory
 
-    def _make_sandbox(self, task_id: UUID) -> Sandbox:
+    def _make_sandbox(self, task_id: UUID, *, user_id: UUID | None = None) -> Sandbox:
         if self._sandbox_factory is not None:
             sb: Sandbox = self._sandbox_factory(task_id)
             return sb
@@ -85,9 +85,10 @@ class Runner:
             manager_url=self._settings.sandbox_manager_url,
             token=self._settings.sandbox_token.get_secret_value(),
             http=self._sandbox_http or self._http,
+            user_id=user_id,
         )
 
-    def _make_browser(self, task_id: UUID) -> BrowserClient:
+    def _make_browser(self, task_id: UUID, *, user_id: UUID | None = None) -> BrowserClient:
         if self._browser_factory is not None:
             br: BrowserClient = self._browser_factory(task_id)
             return br
@@ -97,6 +98,7 @@ class Runner:
             token=self._settings.sandbox_token.get_secret_value(),
             http=self._sandbox_http or self._http,
             trusted_domains=self._settings.browser_trusted_domains,
+            user_id=user_id,
         )
 
     async def _set_terminal(self, task: Task, status: TaskStatus, reason: str) -> None:
@@ -223,8 +225,8 @@ class Runner:
     async def run(self, task: Task) -> None:
         http = self._http or httpx.AsyncClient(timeout=60.0)
         owns_http = self._http is None
-        sandbox = self._make_sandbox(task.id)
-        browser = self._make_browser(task.id)
+        sandbox = self._make_sandbox(task.id, user_id=task.user_id)
+        browser = self._make_browser(task.id, user_id=task.user_id)
         await sandbox.ensure()
 
         try:

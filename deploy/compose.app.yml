@@ -21,6 +21,22 @@ services:
       - app_internal
       - egress
 
+  # Internal-only Squid egress proxy for worker web_fetch (no host ports published).
+  proxy:
+    image: ubuntu/squid:6.6-24.04_beta
+    restart: unless-stopped
+    volumes:
+      - ../docker/squid.conf:/etc/squid/squid.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "squid -k check"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      app_internal:
+        ipv4_address: 172.29.0.2
+      egress:
+
   api:
     image: ${MOBIUS_IMAGE:-ghcr.io/paxni12345-web/mobius-ide:latest}
     build:
@@ -60,6 +76,8 @@ services:
     command: ["python3", "-m", "mobius.agent.worker"]
     env_file:
       - .env
+    environment:
+      MOBIUS_EGRESS_PROXY: http://proxy:3128
     volumes:
       - ./certs:/etc/mobius/certs:ro
       - mobius_fallback_data:/data
@@ -69,6 +87,9 @@ services:
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
+    depends_on:
+      proxy:
+        condition: service_started
     networks:
       - app_internal
       - egress
@@ -102,4 +123,7 @@ volumes:
 networks:
   app_internal:
     internal: true
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
   egress:

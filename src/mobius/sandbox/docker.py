@@ -47,6 +47,7 @@ class Sandbox:
         manager_url: str = "http://sandbox-manager:8080",
         token: str = "",
         http: httpx.AsyncClient | None = None,
+        user_id: UUID | None = None,
     ) -> None:
         self.task_id = task_id
         self.image = image
@@ -55,6 +56,7 @@ class Sandbox:
         self._token = token
         self._http = http
         self._owns_client = http is None
+        self._user_id = str(user_id) if user_id is not None else ""
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -62,7 +64,10 @@ class Sandbox:
         return self._http
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
+        headers = {"Authorization": f"Bearer {self._token}"}
+        if self._user_id:
+            headers["X-Mobius-User-Id"] = self._user_id
+        return headers
 
     def resolve(self, path: str) -> str:
         """Normalize path and verify it stays inside /workspace."""

@@ -107,7 +107,7 @@ def _blob_store(request: Request) -> artifacts_store.BlobStore:
     )
 
 
-def _sandbox_for(request: Request, task_id: UUID) -> Sandbox:
+def _sandbox_for(request: Request, task_id: UUID, *, user_id: UUID | None = None) -> Sandbox:
     factory = getattr(request.app.state, "sandbox_factory", None)
     if factory is not None:
         sb: Sandbox = factory(task_id)
@@ -120,10 +120,11 @@ def _sandbox_for(request: Request, task_id: UUID) -> Sandbox:
         manager_url=s.sandbox_manager_url,
         token=s.sandbox_token.get_secret_value(),
         http=sandbox_http,
+        user_id=user_id,
     )
 
 
-def _browser_for(request: Request, task_id: UUID) -> BrowserClient:
+def _browser_for(request: Request, task_id: UUID, *, user_id: UUID | None = None) -> BrowserClient:
     factory = getattr(request.app.state, "browser_factory", None)
     if factory is not None:
         br: BrowserClient = factory(task_id)
@@ -136,6 +137,7 @@ def _browser_for(request: Request, task_id: UUID) -> BrowserClient:
         token=s.sandbox_token.get_secret_value(),
         http=sandbox_http,
         trusted_domains=s.browser_trusted_domains,
+        user_id=user_id,
     )
 
 
@@ -385,7 +387,7 @@ async def get_tree(
     try:
         async with user_tx(_api_pool(request), user.id) as conn:
             await tasks_store.get(conn, task_id, user_id=user.id)
-        sandbox = _sandbox_for(request, task_id)
+        sandbox = _sandbox_for(request, task_id, user_id=user.id)
         target = sandbox.resolve(path)
         py = (
             "import json, os, pathlib, sys\n"
@@ -422,7 +424,7 @@ async def read_workspace_file(
     try:
         async with user_tx(_api_pool(request), user.id) as conn:
             await tasks_store.get(conn, task_id, user_id=user.id)
-        sandbox = _sandbox_for(request, task_id)
+        sandbox = _sandbox_for(request, task_id, user_id=user.id)
         data = await sandbox.read_file(path)
         if len(data) > MAX_FILE_READ_BYTES:
             raise ToolInputError("File exceeds 2 MB limit for IDE editor")
@@ -448,7 +450,7 @@ async def write_workspace_file(
             if task.status == TaskStatus.RUNNING:
                 raise Conflict("Cannot save file while task is RUNNING")
 
-        sandbox = _sandbox_for(request, task_id)
+        sandbox = _sandbox_for(request, task_id, user_id=user.id)
         existing_bytes = await sandbox.read_file(body.path)
         current_sha = hashlib.sha256(existing_bytes).hexdigest()
         if current_sha != body.base_sha256:
@@ -491,7 +493,7 @@ async def upload_workspace_file(
         if not safe_name or safe_name in {".", ".."}:
             raise ToolInputError("Invalid upload filename")
 
-        sandbox = _sandbox_for(request, task_id)
+        sandbox = _sandbox_for(request, task_id, user_id=user.id)
         dest = f"/workspace/uploads/{safe_name}"
         await sandbox.write_file(dest, data)
         return {"path": dest, "name": safe_name, "size": len(data)}
@@ -627,7 +629,7 @@ async def browser_input(
             task = await tasks_store.get(conn, task_id, user_id=user.id)
             if not task.takeover:
                 raise Conflict("Takeover must be active to send browser input")
-        browser = _browser_for(request, task_id)
+        browser = _browser_for(request, task_id, user_id=user.id)
         res = await browser.call("input", body.model_dump(exclude_none=True), allow_write=True)
         if "error" in res:
             raise SandboxError(str(res["error"]))

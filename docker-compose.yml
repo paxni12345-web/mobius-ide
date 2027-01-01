@@ -19,7 +19,16 @@ services:
     image: ubuntu/squid:6.6-24.04_beta
     volumes:
       - ./docker/squid.conf:/etc/squid/squid.conf:ro
+    # NEVER publish host ports — accessible only from internal app (172.29.0.0/24)
+    # and browser (172.31.0.0/24) networks.
+    healthcheck:
+      test: ["CMD-SHELL", "squid -k check"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     networks:
+      internal:
+        ipv4_address: 172.29.0.2
       mobius-egress:
         ipv4_address: 172.31.0.2
       egress:
@@ -27,16 +36,28 @@ services:
   sandbox-manager:
     build:
       context: .
-      dockerfile: Dockerfile
-    # ONLY sandbox-manager touches containerd / /dev/kvm (specs 05, 09, 20).
+      dockerfile: docker/sandbox-manager.Dockerfile
+    # ONLY sandbox-manager includes nerdctl and touches containerd / /dev/kvm (specs 05, 09, 20).
     # It has NO internet access and exposes NO host ports.
     command: ["python3", "-m", "mobius.sandbox.manager"]
     env_file:
       - .env
+    environment:
+      CONTAINERD_ADDRESS: /run/containerd/containerd.sock
+      CONTAINERD_NAMESPACE: default
+      MOBIUS_BROWSER_EGRESS_PROXY: http://172.31.0.2:3128
+      MOBIUS_SANDBOX_DATA_DIR: /var/lib/mobius
     volumes:
       - /run/containerd/containerd.sock:/run/containerd/containerd.sock
+      - mobius_sandbox_state:/var/lib/mobius
     devices:
       - /dev/kvm:/dev/kvm
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - internal
 
@@ -69,6 +90,8 @@ services:
     command: ["python3", "-m", "mobius.agent.worker"]
     env_file:
       - .env
+    environment:
+      MOBIUS_EGRESS_PROXY: http://proxy:3128
     volumes:
       - mobius_data:/data
     depends_on:
@@ -99,10 +122,14 @@ services:
 volumes:
   pgdata:
   mobius_data:
+  mobius_sandbox_state:
 
 networks:
   internal:
     internal: true
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
   egress:
   mobius-box:
     driver: bridge

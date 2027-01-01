@@ -119,13 +119,15 @@ docker compose -f deploy/compose.app.yml --env-file deploy/.env logs -f --tail=5
 ### 3.1 Rollback ผ่าน GitHub Actions (แนะนำ)
 1. ไปที่ GitHub → **Actions** → **Deploy Möbius.ide** → **Run workflow**
 2. ใส่ค่า `image_tag` เป็น Git SHA เวอร์ชันก่อนหน้าที่ใช้งานได้ปกติ
-3. ระบบจะดึง image เก่าและสลับ container `api` และ `worker` ทันทีพร้อมตรวจ `/healthz`
+3. ระบบจะ checkout commit (`git checkout --detach`) + สลับ image เก่า และตรวจ `/healthz` (หาก healthcheck ล้มเหลวจะ rollback **ทั้งโค้ดและ image** กลับอัตโนมัติ)
 
 ### 3.2 Rollback ด้วยมือบน App Server
 ```bash
 cd /opt/mobius
 docker images ghcr.io/paxni12345-web/mobius-ide
 
+git fetch --prune origin
+git checkout --detach <PREVIOUS_SHA>
 sed -i 's|^MOBIUS_IMAGE=.*|MOBIUS_IMAGE=ghcr.io/paxni12345-web/mobius-ide:<PREVIOUS_SHA>|' deploy/.env
 docker compose -f deploy/compose.app.yml --env-file deploy/.env pull api worker
 docker compose -f deploy/compose.app.yml --env-file deploy/.env up -d --remove-orphans

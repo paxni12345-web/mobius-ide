@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from mobius.errors import ConfigError
@@ -25,6 +25,13 @@ class Settings(BaseSettings):
 
     primary_provider: ProviderName = "anthropic"
     fallback_provider: ProviderName | None = None
+
+    @field_validator("fallback_provider", mode="before")
+    @classmethod
+    def _empty_fallback_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
     anthropic_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     anthropic_model: str = ""
@@ -45,7 +52,8 @@ class Settings(BaseSettings):
     require_approval: list[str] = Field(default_factory=list)
 
     brave_api_key: SecretStr = SecretStr("")
-    egress_proxy: str = "http://127.0.0.1:3128"
+    egress_proxy: str = "http://proxy:3128"
+    browser_egress_proxy: str = ""
 
     data_dir: Path = Path("./data")
     browser_trusted_domains: list[str] = Field(default_factory=list)
@@ -82,10 +90,17 @@ class Settings(BaseSettings):
     max_concurrent_tasks_per_user: int = 2
     daily_credit_cap: int = 100000
 
-    # Sandbox manager runtime (spec 20, 23)
+    # Sandbox manager runtime, retention, quotas, and CPU guard (specs 20, 23)
     sandbox_network: str = "mobius-box"
     browser_network: str = "mobius-egress"
     kata_runtime: str = "io.containerd.kata.v2"
+    sandbox_data_dir: Path = Path("./data/sandbox-state")
+    workspace_quota_bytes: int = 2 * 1024 * 1024 * 1024
+    daily_egress_bytes_cap: int = 2 * 1024 * 1024 * 1024
+    cpu_limit: float = 2.0
+    cpu_sustained_seconds: int = 600
+    cpu_high_threshold_percent: float = 95.0
+    admin_alert_webhook: str = ""
     idle_vm_seconds: int = 900
     volume_retention_days: int = 30
     sandbox_tls_cert: str = ""
@@ -140,6 +155,9 @@ def validate_settings(settings: Settings) -> Settings:
     parsed_public = urlparse(settings.public_url.strip())
     if parsed_public.scheme.lower() != "https" or not parsed_public.netloc:
         raise ConfigError("MOBIUS_PUBLIC_URL must use https:// (spec 30)")
+    parsed_proxy = urlparse(settings.egress_proxy.strip())
+    if parsed_proxy.scheme.lower() not in {"http", "https"} or not parsed_proxy.netloc:
+        raise ConfigError("MOBIUS_EGRESS_PROXY must be a valid http:// or https:// URL")
     s3_fields = (
         settings.s3_endpoint.strip(),
         settings.s3_bucket.strip(),

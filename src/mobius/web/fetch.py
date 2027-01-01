@@ -40,7 +40,7 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     return False
 
 
-async def validate_public_url(url: str) -> str:
+async def validate_public_url(url: str, *, allow_proxy_dns: bool = False) -> str:
     """Validate http/https scheme and verify resolved DNS IPs are all public."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -68,6 +68,10 @@ async def validate_public_url(url: str) -> str:
             type=socket.SOCK_STREAM,
         )
     except socket.gaierror as exc:
+        if allow_proxy_dns:
+            # Isolated --internal networks have no local DNS; Squid resolves and enforces
+            # denied_ipv4/denied_ipv6/to_localhost ACLs after DNS resolution.
+            return url
         raise ToolInputError(f"DNS resolution failed for {host}: {exc}") from exc
 
     if not infos:
@@ -102,7 +106,8 @@ async def fetch(
 
     Returns (final_url, extracted_text). PDFs are saved to /workspace/downloads/.
     """
-    current_url = await validate_public_url(url)
+    use_proxy = transport is None and bool(proxy and proxy.strip())
+    current_url = await validate_public_url(url, allow_proxy_dns=use_proxy)
 
     client_kwargs: dict[str, Any] = {
         "follow_redirects": False,
@@ -111,8 +116,10 @@ async def fetch(
     }
     if transport is not None:
         client_kwargs["transport"] = transport
-    elif proxy:
-        client_kwargs["proxy"] = proxy
+    elif use_proxy:
+        client_kwargs["proxy"] = proxy.strip()
+    else:
+        raise ToolInputError("egress_proxy is required for web_fetch")
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         for hop in range(MAX_REDIRECTS + 1):
@@ -124,7 +131,7 @@ async def fetch(
                     if not location:
                         raise ToolInputError("Redirect response missing Location header")
                     next_url = urljoin(current_url, location)
-                    current_url = await validate_public_url(next_url)
+                    current_url = await validate_public_url(next_url, allow_proxy_dns=use_proxy)
                     continue
 
                 if resp.status_code >= 400:
