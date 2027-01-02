@@ -69,7 +69,7 @@ jobs:
           name: web-dist
           path: web/dist
       - working-directory: desktop
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - working-directory: desktop
         run: npm run build
       - working-directory: desktop
