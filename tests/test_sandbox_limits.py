@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,13 @@ from fastapi.testclient import TestClient
 
 from mobius.errors import SandboxError
 from mobius.sandbox.manager import (
+    MAX_OUTPUT_BYTES,
     ExecRequest,
     ExecResponse,
     QuotaExceededError,
     RuntimeController,
+    _parse_nerdctl_exec_exit_code,
+    _run_capped_subprocess,
     build_exec_argv,
     build_run_argv,
     create_manager_app,
@@ -521,3 +525,115 @@ async def test_exec_cmd_recovers_from_quota_timeout_and_stage1_vs_stage2(
     assert rm_final.exit_code == 0
     assert killed_cids == [cid_hex]
     assert rm_attempts == 2
+
+
+def test_parse_nerdctl_exec_exit_code() -> None:
+    assert (
+        _parse_nerdctl_exec_exit_code(
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n'
+        )
+        == 124
+    )
+    assert _parse_nerdctl_exec_exit_code("FATA[0000] exec failed with exit code 137\n\n") == 137
+    assert (
+        _parse_nerdctl_exec_exit_code(
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n'
+            'time="2027-01-02T08:27:36Z" level=fatal msg="exec failed with exit code 1"\n'
+        )
+        == 1
+    )
+    assert (
+        _parse_nerdctl_exec_exit_code(
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n'
+            "normal trailing output\n"
+        )
+        is None
+    )
+    assert (
+        _parse_nerdctl_exec_exit_code(
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 0"\n'
+        )
+        is None
+    )
+    assert _parse_nerdctl_exec_exit_code("") is None
+    assert _parse_nerdctl_exec_exit_code("some unrelated error\n") is None
+
+
+async def test_run_capped_subprocess_recovers_nerdctl_exec_exit_codes() -> None:
+    cases = [
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n',
+            124,
+            True,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 137"\n',
+            137,
+            True,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 9"\n',
+            9,
+            True,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 2"\n',
+            2,
+            False,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n'
+            'time="2027-01-02T08:27:36Z" level=fatal msg="exec failed with exit code 1"\n',
+            1,
+            False,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 0"\n',
+            1,
+            False,
+        ),
+        (
+            0,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\n',
+            0,
+            False,
+        ),
+        (
+            1,
+            'time="2027-01-02T08:27:35Z" level=fatal msg="signal: killed"\n',
+            1,
+            True,
+        ),
+        (
+            1,
+            "guest output: signal: killed\n"
+            'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 2"\n',
+            2,
+            False,
+        ),
+    ]
+    script = "import sys; sys.stderr.write(sys.argv[2]); sys.exit(int(sys.argv[1]))"
+    for proc_rc, stderr_payload, expected_rc, expected_timed_out in cases:
+        res = await _run_capped_subprocess(
+            [sys.executable, "-c", script, str(proc_rc), stderr_payload],
+            timeout_s=10,
+        )
+        assert res.exit_code == expected_rc, (proc_rc, stderr_payload, res)
+        assert res.timed_out is expected_timed_out, (proc_rc, stderr_payload, res)
+
+    large_script = (
+        "import sys; "
+        f"sys.stderr.buffer.write(b'x' * ({MAX_OUTPUT_BYTES} + 4096) + "
+        'b\'time="2027-01-02T08:27:35Z" level=fatal msg="exec failed with exit code 124"\\n\'); '
+        "sys.exit(1)"
+    )
+    large_res = await _run_capped_subprocess([sys.executable, "-c", large_script], timeout_s=10)
+    assert len(large_res.stderr.encode("utf-8")) <= MAX_OUTPUT_BYTES
+    assert large_res.exit_code == 124
+    assert large_res.timed_out is True

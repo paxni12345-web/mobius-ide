@@ -47,6 +47,11 @@ DEFAULT_RUNTIME_BIN = "nerdctl"
 KATA_RUNTIME = "io.containerd.kata.v2"
 _INLINE_STDIN_MAX_BYTES = 48 * 1024  # 64 KiB base64, safely under Linux MAX_ARG_STRLEN
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+_STDERR_TAIL_BYTES = 2048
+_NERDCTL_EXEC_EXIT_RE = re.compile(
+    r'(?:level=fatal\s+msg="exec failed with exit code (\d+)"'
+    r"|FATA\[\d+\]\s+exec failed with exit code (\d+))\s*$"
+)
 _SHIM_PROC_MARKERS = ("containerd-shim", "qemu-system", "cloud-hypervisor", "virtiofsd")
 _UNRESPONSIVE_RUNTIME_ERROR_MARKERS = (
     "is paused",
@@ -358,6 +363,21 @@ def _kill_container_shim_processes(container_id: str) -> list[int]:
     return killed
 
 
+def _parse_nerdctl_exec_exit_code(stderr_tail: str) -> int | None:
+    """Extract guest exit code from nerdctl's trailing fatal exec line."""
+    for line in reversed(stderr_tail.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _NERDCTL_EXEC_EXIT_RE.search(stripped)
+        if match is None:
+            return None
+        code_str = match.group(1) or match.group(2)
+        code = int(code_str)
+        return code if code > 0 else None
+    return None
+
+
 async def _run_capped_subprocess(
     argv: list[str],
     *,
@@ -373,8 +393,13 @@ async def _run_capped_subprocess(
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    err_tail = bytearray()
 
-    async def _read_capped(stream: asyncio.StreamReader | None, chunks: list[bytes]) -> None:
+    async def _read_capped(
+        stream: asyncio.StreamReader | None,
+        chunks: list[bytes],
+        tail: bytearray | None = None,
+    ) -> None:
         if stream is None:
             return
         total = 0
@@ -386,10 +411,18 @@ async def _run_capped_subprocess(
             if remaining > 0:
                 chunks.append(chunk[:remaining])
                 total += min(len(chunk), remaining)
+            if tail is not None:
+                if len(chunk) >= _STDERR_TAIL_BYTES:
+                    tail[:] = chunk[-_STDERR_TAIL_BYTES:]
+                else:
+                    tail.extend(chunk)
+                    overflow = len(tail) - _STDERR_TAIL_BYTES
+                    if overflow > 0:
+                        del tail[:overflow]
 
     timed_out = False
     out_task = asyncio.create_task(_read_capped(proc.stdout, out_chunks))
-    err_task = asyncio.create_task(_read_capped(proc.stderr, err_chunks))
+    err_task = asyncio.create_task(_read_capped(proc.stderr, err_chunks, err_tail))
     try:
         if stdin_bytes is not None and proc.stdin is not None:
             proc.stdin.write(stdin_bytes)
@@ -433,11 +466,20 @@ async def _run_capped_subprocess(
     stdout_b = b"".join(out_chunks)
     stderr_b = b"".join(err_chunks)
     stderr_text = stderr_b.decode("utf-8", errors="replace")
-    if exit_code in (124, 137, -9) or (
-        exit_code != 0
-        and (
-            "exec failed with exit code 9" in stderr_text
-            or "signal: killed" in stderr_text.lower()
+    err_tail_text = bytes(err_tail).decode("utf-8", errors="replace")
+    nerdctl_exec_code: int | None = None
+    if exit_code == 1 and not timed_out:
+        nerdctl_exec_code = _parse_nerdctl_exec_exit_code(err_tail_text)
+        if nerdctl_exec_code is not None:
+            exit_code = nerdctl_exec_code
+
+    if (
+        exit_code in (124, 137, -9)
+        or nerdctl_exec_code == 9
+        or (
+            exit_code != 0
+            and nerdctl_exec_code is None
+            and "signal: killed" in err_tail_text.lower()
         )
     ):
         timed_out = True
