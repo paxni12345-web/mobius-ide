@@ -123,7 +123,7 @@ async def run_worker(settings: Settings, *, owner: str | None = None) -> None:
         await db.migrate(pool, migrations_dir)
 
     http = httpx.AsyncClient(timeout=300.0)
-    sandbox_http = httpx.AsyncClient(timeout=660.0, verify=settings.sandbox_tls_ca or True)
+    sandbox_http = httpx.AsyncClient(timeout=720.0, verify=settings.sandbox_tls_ca or True)
     primary = _build_provider(settings.primary_provider, settings, http)
     fallback = (
         _build_provider(settings.fallback_provider, settings, http)

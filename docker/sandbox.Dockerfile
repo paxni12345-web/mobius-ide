@@ -36,6 +36,8 @@ ENV PYTHONUSERBASE=/workspace/.local \
     PATH="/workspace/.local/bin:/workspace/.npm-global/bin:/usr/local/bin:/usr/bin:/bin" \
     HOME=/tmp
 
+RUN printf 'precedence ::ffff:0:0/96  100\n' >> /etc/gai.conf
+
 USER 1000:1000
 WORKDIR /workspace
 

@@ -16,6 +16,7 @@ import logging
 import os
 import platform
 import re
+import signal
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 import httpx
@@ -44,6 +45,74 @@ MAX_OUTPUT_BYTES = 1024 * 1024  # 1 MB cap per spec 05
 MIN_WORKSPACE_QUOTA_BYTES = 4 * 1024 * 1024  # 4 MiB minimum for ext4 loopback image
 DEFAULT_RUNTIME_BIN = "nerdctl"
 KATA_RUNTIME = "io.containerd.kata.v2"
+_INLINE_STDIN_MAX_BYTES = 48 * 1024  # 64 KiB base64, safely under Linux MAX_ARG_STRLEN
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+_SHIM_PROC_MARKERS = ("containerd-shim", "qemu-system", "cloud-hypervisor", "virtiofsd")
+_UNRESPONSIVE_RUNTIME_ERROR_MARKERS = (
+    "is paused",
+    "task is paused",
+    "not running",
+    "no running task",
+    "stopped state",
+    "cannot exec in",
+    "status unknown",
+    "state is unknown",
+    "failed to create shim",
+)
+
+_STDIN_INLINE_PY = (
+    "import base64, subprocess, sys\n"
+    "data = base64.b64decode(sys.argv[1])\n"
+    "proc = subprocess.run(sys.argv[2:], input=data)\n"
+    "sys.exit(proc.returncode)\n"
+)
+_STDIN_WRITE_CHUNK_PY = (
+    "import base64, os, sys\n"
+    "path, mode = sys.argv[1], sys.argv[2]\n"
+    "data = base64.b64decode(sys.argv[3])\n"
+    "flags = os.O_WRONLY | (os.O_CREAT | os.O_TRUNC if mode == 'w' else os.O_APPEND)\n"
+    "fd = os.open(path, flags, 0o600)\n"
+    "with os.fdopen(fd, 'wb') as f:\n"
+    "  f.write(data)\n"
+)
+_STDIN_FILE_PY = (
+    "import os, subprocess, sys\n"
+    "path = sys.argv[1]\n"
+    "with open(path, 'rb') as f:\n"
+    "  try:\n"
+    "    os.unlink(path)\n"
+    "  except OSError:\n"
+    "    pass\n"
+    "  proc = subprocess.run(sys.argv[2:], stdin=f)\n"
+    "sys.exit(proc.returncode)\n"
+)
+_REAP_STRAY_PROCS_PY = (
+    "import os, pathlib, signal\n"
+    "me = os.getpid()\n"
+    "keep = {1, me}\n"
+    "cur = me\n"
+    "seen = set()\n"
+    "while cur > 1 and cur not in seen:\n"
+    "  seen.add(cur)\n"
+    "  try:\n"
+    "    stat = pathlib.Path(f'/proc/{cur}/stat').read_text()\n"
+    "    ppid = int(stat[stat.rindex(')') + 2:].split()[1])\n"
+    "  except (OSError, ValueError, IndexError):\n"
+    "    break\n"
+    "  keep.add(ppid)\n"
+    "  cur = ppid\n"
+    "for entry in os.listdir('/proc'):\n"
+    "  if not entry.isdigit():\n"
+    "    continue\n"
+    "  pid = int(entry)\n"
+    "  if pid in keep:\n"
+    "    continue\n"
+    "  try:\n"
+    "    os.kill(pid, signal.SIGKILL)\n"
+    "  except OSError:\n"
+    "    pass\n"
+    "print('MOBIUS_HEALTH_OK')\n"
+)
 
 BoxKind = Literal["sandbox", "browser"]
 RunnerFn = Callable[..., Any]
@@ -51,6 +120,10 @@ RunnerFn = Callable[..., Any]
 
 class QuotaExceededError(SandboxError):
     """Raised when workspace disk quota or daily per-user network quota is exceeded."""
+
+
+class _SandboxUnresponsiveError(SandboxError):
+    """Raised when a sandbox fails a health/quota exec because its runtime is wedged."""
 
 
 class ExecRequest(BaseModel):
@@ -80,6 +153,8 @@ class BoxRecord:
     user_key: str = "global"
     last_net_bytes: int = 0
     high_cpu_since: float | None = None
+    container_id: str = ""
+    restart_gen: int = 0
 
 
 _BYTE_UNITS: dict[str, int] = {
@@ -236,19 +311,51 @@ def build_run_argv(
     ]
 
 
-def build_exec_argv(cname: str, argv: list[str], timeout_s: int) -> list[str]:
-    """Build nerdctl exec command wrapped in timeout -s KILL."""
-    return [
-        DEFAULT_RUNTIME_BIN,
-        "exec",
-        "-i",
-        cname,
-        "timeout",
-        "-s",
-        "KILL",
-        str(timeout_s),
-        *argv,
-    ]
+def build_exec_argv(
+    cname: str,
+    argv: list[str],
+    timeout_s: int,
+    *,
+    interactive: bool = False,
+) -> list[str]:
+    """Build nerdctl exec command wrapped in timeout -k 2 (omits -i unless interactive)."""
+    cmd = [DEFAULT_RUNTIME_BIN, "exec"]
+    if interactive:
+        cmd.append("-i")
+    cmd.extend([cname, "timeout", "-k", "2", str(timeout_s), *argv])
+    return cmd
+
+
+def _kill_container_shim_processes(container_id: str) -> list[int]:
+    """Send SIGKILL to wedged Kata shim/VMM processes matching an exact hex container ID."""
+    if not _CONTAINER_ID_RE.fullmatch(container_id):
+        return []
+    killed: list[int] = []
+    cid_bytes = container_id.encode("ascii")
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return []
+    for entry in os.listdir(proc_dir):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            cmdline = (proc_dir / entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if cid_bytes not in cmdline:
+            continue
+        cmdline_text = cmdline.decode("utf-8", errors="ignore")
+        if not any(marker in cmdline_text for marker in _SHIM_PROC_MARKERS):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            continue
+    return killed
 
 
 async def _run_capped_subprocess(
@@ -264,10 +371,12 @@ async def _run_capped_subprocess(
         stderr=asyncio.subprocess.PIPE,
     )
 
-    async def _read_capped(stream: asyncio.StreamReader | None) -> bytes:
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    async def _read_capped(stream: asyncio.StreamReader | None, chunks: list[bytes]) -> None:
         if stream is None:
-            return b""
-        chunks: list[bytes] = []
+            return
         total = 0
         while True:
             chunk = await stream.read(65536)
@@ -277,36 +386,66 @@ async def _run_capped_subprocess(
             if remaining > 0:
                 chunks.append(chunk[:remaining])
                 total += min(len(chunk), remaining)
-        return b"".join(chunks)
 
     timed_out = False
+    out_task = asyncio.create_task(_read_capped(proc.stdout, out_chunks))
+    err_task = asyncio.create_task(_read_capped(proc.stderr, err_chunks))
     try:
         if stdin_bytes is not None and proc.stdin is not None:
             proc.stdin.write(stdin_bytes)
             await proc.stdin.drain()
             proc.stdin.close()
-        out_task = asyncio.create_task(_read_capped(proc.stdout))
-        err_task = asyncio.create_task(_read_capped(proc.stderr))
         try:
-            exit_code = await asyncio.wait_for(proc.wait(), timeout=timeout_s + 5)
+            exit_code = await asyncio.wait_for(proc.wait(), timeout=timeout_s + 8)
         except TimeoutError:
             timed_out = True
-            proc.kill()
-            exit_code = await proc.wait()
-        stdout_b, stderr_b = await asyncio.gather(out_task, err_task)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                exit_code = await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except TimeoutError:
+                exit_code = -9
+        drain_timeout = 2.0 if timed_out else 10.0
+        try:
+            await asyncio.wait_for(asyncio.gather(out_task, err_task), timeout=drain_timeout)
+        except TimeoutError:
+            out_task.cancel()
+            err_task.cancel()
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
     except Exception:
         if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except TimeoutError:
+                pass
+        out_task.cancel()
+        err_task.cancel()
+        await asyncio.gather(out_task, err_task, return_exceptions=True)
         raise
 
-    if exit_code in (124, 137):
+    stdout_b = b"".join(out_chunks)
+    stderr_b = b"".join(err_chunks)
+    stderr_text = stderr_b.decode("utf-8", errors="replace")
+    if exit_code in (124, 137, -9) or (
+        exit_code != 0
+        and (
+            "exec failed with exit code 9" in stderr_text
+            or "signal: killed" in stderr_text.lower()
+        )
+    ):
         timed_out = True
 
     return ExecResponse(
         exit_code=int(exit_code),
         stdout=stdout_b.decode("utf-8", errors="replace"),
-        stderr=stderr_b.decode("utf-8", errors="replace"),
+        stderr=stderr_text,
         timed_out=timed_out,
     )
 
@@ -824,14 +963,244 @@ class RuntimeController:
         )
         return bool(rm.exit_code == 0)
 
+    async def _force_remove_container(self, cname: str, container_id: str = "") -> ExecResponse:
+        """Remove container; if removal fails or times out, kill wedged shim/VMM and retry."""
+        rm: ExecResponse = await self._runner(
+            [DEFAULT_RUNTIME_BIN, "rm", "-f", cname],
+            timeout_s=15,
+            stdin_bytes=None,
+        )
+        if rm.exit_code == 0 and not rm.timed_out:
+            return rm
+
+        cid = container_id.strip()
+        if not cid:
+            insp: ExecResponse = await self._runner(
+                [DEFAULT_RUNTIME_BIN, "inspect", "-f", "{{.ID}}", cname],
+                timeout_s=8,
+                stdin_bytes=None,
+            )
+            if insp.exit_code == 0 and not insp.timed_out:
+                cid = insp.stdout.strip().splitlines()[-1].strip() if insp.stdout.strip() else ""
+        if cid:
+            killed = await asyncio.to_thread(_kill_container_shim_processes, cid)
+            if killed:
+                logger.warning(
+                    "Killed wedged shim/VMM PIDs %s for %s (%s)", killed, cname, cid[:12]
+                )
+                for attempt in range(3):
+                    await asyncio.sleep(0.5 if attempt == 0 else 1.0)
+                    rm = await self._runner(
+                        [DEFAULT_RUNTIME_BIN, "rm", "-f", cname],
+                        timeout_s=15,
+                        stdin_bytes=None,
+                    )
+                    if rm.exit_code == 0 and not rm.timed_out:
+                        break
+        return rm
+
+    async def _exec_with_stdin(
+        self,
+        cname: str,
+        argv: list[str],
+        timeout_s: int,
+        stdin_bytes: bytes,
+    ) -> ExecResponse:
+        """Deliver stdin without nerdctl exec -i so Kata receives reliable guest-side EOF."""
+        if len(stdin_bytes) <= _INLINE_STDIN_MAX_BYTES:
+            b64 = base64.b64encode(stdin_bytes).decode("ascii")
+            res: ExecResponse = await self._runner(
+                build_exec_argv(cname, ["python3", "-c", _STDIN_INLINE_PY, b64, *argv], timeout_s),
+                timeout_s=timeout_s,
+                stdin_bytes=None,
+            )
+            return res
+
+        tmp_path = f"/tmp/.mobius-stdin-{uuid4().hex}"  # noqa: S108
+        for offset in range(0, len(stdin_bytes), _INLINE_STDIN_MAX_BYTES):
+            chunk = stdin_bytes[offset : offset + _INLINE_STDIN_MAX_BYTES]
+            mode = "w" if offset == 0 else "a"
+            b64 = base64.b64encode(chunk).decode("ascii")
+            stage_res: ExecResponse = await self._runner(
+                build_exec_argv(
+                    cname,
+                    ["python3", "-c", _STDIN_WRITE_CHUNK_PY, tmp_path, mode, b64],
+                    15,
+                ),
+                timeout_s=15,
+                stdin_bytes=None,
+            )
+            if stage_res.exit_code != 0 or stage_res.timed_out:
+                await self._runner(
+                    build_exec_argv(cname, ["rm", "-f", tmp_path], 5),
+                    timeout_s=5,
+                    stdin_bytes=None,
+                )
+                return stage_res
+
+        run_res: ExecResponse = await self._runner(
+            build_exec_argv(cname, ["python3", "-c", _STDIN_FILE_PY, tmp_path, *argv], timeout_s),
+            timeout_s=timeout_s,
+            stdin_bytes=None,
+        )
+        return run_res
+
+    async def _create_and_verify_box_locked(
+        self,
+        task_id: UUID,
+        kind: BoxKind,
+        *,
+        user_key: str,
+    ) -> BoxRecord:
+        """Create container (preserving existing volume) and verify it responds to exec."""
+        key = (task_id, kind)
+        cname = container_name(task_id, kind)
+        vol = volume_name(task_id)
+        prev = self._boxes.get(key)
+        last_err = ""
+
+        for attempt in range(2):
+            ws_source: str | None = None
+            if kind == "sandbox":
+                ws_source = await self._ensure_workspace_volume(vol)
+            run_argv = build_run_argv(
+                self._settings,
+                task_id,
+                kind,
+                workspace_source=ws_source,
+            )
+            created: ExecResponse = await self._runner(run_argv, timeout_s=60, stdin_bytes=None)
+            if created.exit_code != 0 or created.timed_out:
+                last_err = created.stderr.strip() or created.stdout.strip() or "create timed out"
+                logger.error("Failed to create %s (attempt %d): %s", cname, attempt + 1, last_err)
+                await self._force_remove_container(cname, prev.container_id if prev else "")
+                if attempt == 0:
+                    continue
+                raise SandboxError(f"Failed to create {cname}: {last_err}")
+
+            out_lines = created.stdout.strip().splitlines()
+            raw_id = out_lines[-1].strip() if out_lines else ""
+            cid = raw_id if _CONTAINER_ID_RE.fullmatch(raw_id) else ""
+
+            if kind == "sandbox":
+                probe: ExecResponse = await self._runner(
+                    build_exec_argv(cname, ["bash", "-lc", "test -d .git || git init -q"], 15),
+                    timeout_s=15,
+                    stdin_bytes=None,
+                )
+            else:
+                probe = await self._runner(
+                    build_exec_argv(cname, ["true"], 10),
+                    timeout_s=10,
+                    stdin_bytes=None,
+                )
+            if probe.exit_code == 0 and not probe.timed_out:
+                next_gen = (prev.restart_gen + 1) if prev is not None else 1
+                rec = BoxRecord(
+                    task_id=task_id,
+                    kind=kind,
+                    container=cname,
+                    volume=vol,
+                    last_used=self._clock(),
+                    user_key=user_key,
+                    container_id=cid,
+                    restart_gen=next_gen,
+                )
+                self._boxes[key] = rec
+                return rec
+
+            last_err = probe.stderr.strip() or probe.stdout.strip() or f"exit={probe.exit_code}"
+            logger.warning(
+                "Newly created %s failed readiness probe (attempt %d, timed_out=%s): %s",
+                cname,
+                attempt + 1,
+                probe.timed_out,
+                last_err,
+            )
+            await self._force_remove_container(cname, cid)
+
+        raise SandboxError(f"Failed to initialize healthy box {cname}: {last_err}")
+
+    async def _restart_box(
+        self,
+        task_id: UUID,
+        kind: BoxKind,
+        *,
+        user_key: str,
+        expected_gen: int | None = None,
+    ) -> BoxRecord | None:
+        """Force-remove a wedged container and recreate it while preserving /workspace data."""
+        key = (task_id, kind)
+        async with self._lock_for(key):
+            rec = self._boxes.get(key)
+            if expected_gen is not None and rec is not None and rec.restart_gen != expected_gen:
+                return rec
+            cname = container_name(task_id, kind)
+            cid = rec.container_id if rec is not None else ""
+            logger.warning("Restarting unresponsive box %s (cid=%s)", cname, cid[:12])
+            await self._force_remove_container(cname, cid)
+            new_rec = await self._create_and_verify_box_locked(task_id, kind, user_key=user_key)
+            if kind == "sandbox":
+                await self._touch_volume(volume_name(task_id))
+            return new_rec
+
+    async def _recover_after_timeout(
+        self,
+        task_id: UUID,
+        kind: BoxKind,
+        timed_out_res: ExecResponse,
+        *,
+        user_key: str,
+        expected_gen: int | None,
+    ) -> None:
+        """Two-stage self-healing after timeout: reap stray procs, else restart the box."""
+        cname = container_name(task_id, kind)
+        if kind == "sandbox" and timed_out_res.exit_code >= 0:
+            reap: ExecResponse = await self._runner(
+                build_exec_argv(cname, ["python3", "-c", _REAP_STRAY_PROCS_PY], 5),
+                timeout_s=5,
+                stdin_bytes=None,
+            )
+            if reap.exit_code == 0 and not reap.timed_out and "MOBIUS_HEALTH_OK" in reap.stdout:
+                logger.info("Recovered %s after timeout by reaping stray guest processes", cname)
+                return
+            logger.warning(
+                "Stray-process cleanup probe failed for %s (exit=%d, timed_out=%s); restarting",
+                cname,
+                reap.exit_code,
+                reap.timed_out,
+            )
+
+        try:
+            await self._restart_box(
+                task_id,
+                kind,
+                user_key=user_key,
+                expected_gen=expected_gen,
+            )
+        except SandboxError as exc:
+            await self._emit_alert("sandbox_recovery_failed", cname, str(exc))
+
     async def check_workspace_quota(self, task_id: UUID) -> int:
         """Measure /workspace disk usage and raise QuotaExceededError above quota (spec 20)."""
         cname = container_name(task_id, "sandbox")
         res: ExecResponse = await self._runner(
             build_exec_argv(cname, ["du", "-sb", "/workspace"], 15),
-            timeout_s=20,
+            timeout_s=15,
             stdin_bytes=None,
         )
+        err_low = res.stderr.lstrip().lower()
+        runtime_unresponsive = (
+            res.exit_code != 0
+            and not err_low.startswith("du:")
+            and any(marker in err_low for marker in _UNRESPONSIVE_RUNTIME_ERROR_MARKERS)
+        )
+        if res.timed_out or res.exit_code < 0 or runtime_unresponsive:
+            raise _SandboxUnresponsiveError(
+                f"Workspace quota check failed for {cname} "
+                f"(exit={res.exit_code}, timed_out={res.timed_out}): "
+                f"{res.stderr.strip()[:200]}"
+            )
         if res.exit_code != 0:
             return 0
         first_token = res.stdout.strip().split()[0] if res.stdout.strip() else "0"
@@ -863,12 +1232,14 @@ class RuntimeController:
         async with self._lock_for(key):
             cname = container_name(task_id, kind)
             vol = volume_name(task_id)
+            prev = self._boxes.get(key)
             inspect: ExecResponse = await self._runner(
                 [DEFAULT_RUNTIME_BIN, "inspect", "-f", "{{.State.Running}}", cname],
                 timeout_s=15,
                 stdin_bytes=None,
             )
-            if inspect.exit_code == 0:
+            healthy_existing = False
+            if inspect.exit_code == 0 and not inspect.timed_out:
                 if inspect.stdout.strip().lower() != "true":
                     if kind == "sandbox" and self._settings.workspace_quota_mode == "loop":
                         await self._ensure_workspace_volume(vol)
@@ -877,39 +1248,53 @@ class RuntimeController:
                         timeout_s=30,
                         stdin_bytes=None,
                     )
-                    if started.exit_code != 0:
-                        raise SandboxError(f"Failed to start {cname}: {started.stderr.strip()}")
-            else:
-                ws_source: str | None = None
-                if kind == "sandbox":
-                    ws_source = await self._ensure_workspace_volume(vol)
-                run_argv = build_run_argv(
-                    self._settings,
-                    task_id,
-                    kind,
-                    workspace_source=ws_source,
-                )
-                created: ExecResponse = await self._runner(run_argv, timeout_s=60, stdin_bytes=None)
-                if created.exit_code != 0:
-                    logger.error("Failed to create %s: %s", cname, created.stderr.strip())
-                    raise SandboxError(f"Failed to create {cname}: {created.stderr.strip()}")
-                if kind == "sandbox":
-                    await self._runner(
-                        build_exec_argv(cname, ["bash", "-lc", "test -d .git || git init -q"], 30),
-                        timeout_s=35,
+                    if started.exit_code == 0 and not started.timed_out:
+                        healthy_existing = True
+                    else:
+                        logger.warning(
+                            "Failed to start %s (%s); recreating",
+                            cname,
+                            started.stderr.strip(),
+                        )
+                        await self._force_remove_container(cname, prev.container_id if prev else "")
+                else:
+                    probe: ExecResponse = await self._runner(
+                        build_exec_argv(cname, ["true"], 10),
+                        timeout_s=10,
                         stdin_bytes=None,
                     )
+                    if probe.exit_code == 0 and not probe.timed_out:
+                        healthy_existing = True
+                    else:
+                        logger.warning(
+                            "Existing box %s failed health probe (exit=%d, timed_out=%s); "
+                            "recreating",
+                            cname,
+                            probe.exit_code,
+                            probe.timed_out,
+                        )
+                        await self._force_remove_container(cname, prev.container_id if prev else "")
+            elif inspect.timed_out:
+                await self._force_remove_container(cname, prev.container_id if prev else "")
+
+            if healthy_existing:
+                self._boxes[key] = BoxRecord(
+                    task_id=task_id,
+                    kind=kind,
+                    container=cname,
+                    volume=vol,
+                    last_used=self._clock(),
+                    user_key=user_key,
+                    last_net_bytes=prev.last_net_bytes if prev is not None else 0,
+                    high_cpu_since=prev.high_cpu_since if prev is not None else None,
+                    container_id=prev.container_id if prev is not None else "",
+                    restart_gen=prev.restart_gen if prev is not None else 0,
+                )
+            else:
+                await self._create_and_verify_box_locked(task_id, kind, user_key=user_key)
 
             if kind == "sandbox":
                 await self._touch_volume(vol)
-            self._boxes[key] = BoxRecord(
-                task_id=task_id,
-                kind=kind,
-                container=cname,
-                volume=vol,
-                last_used=self._clock(),
-                user_key=user_key,
-            )
             return {"container": cname, "volume": vol, "status": "running"}
 
     async def exec_cmd(
@@ -924,17 +1309,54 @@ class RuntimeController:
         rec = self._boxes.get(key)
         effective_user = user_key or (rec.user_key if rec is not None else "global")
         self._check_user_daily_quota(effective_user)
+        if rec is not None:
+            rec.last_used = self._clock()
+        start_gen = rec.restart_gen if rec is not None else 0
+
         if kind == "sandbox":
-            await self.check_workspace_quota(task_id)
+            try:
+                await self.check_workspace_quota(task_id)
+            except _SandboxUnresponsiveError:
+                await self._restart_box(
+                    task_id,
+                    kind,
+                    user_key=effective_user,
+                    expected_gen=start_gen,
+                )
+                rec = self._boxes.get(key)
+                start_gen = rec.restart_gen if rec is not None else 0
+                try:
+                    await self.check_workspace_quota(task_id)
+                except _SandboxUnresponsiveError as exc:
+                    raise SandboxError(str(exc)) from exc
 
         cname = container_name(task_id, kind)
         stdin_bytes = base64.b64decode(req.stdin_b64) if req.stdin_b64 is not None else None
-        exec_argv = build_exec_argv(cname, req.argv, req.timeout_s)
-        res: ExecResponse = await self._runner(
-            exec_argv,
-            timeout_s=req.timeout_s,
-            stdin_bytes=stdin_bytes,
-        )
+        if stdin_bytes is not None:
+            res: ExecResponse = await self._exec_with_stdin(
+                cname,
+                req.argv,
+                req.timeout_s,
+                stdin_bytes,
+            )
+        else:
+            exec_argv = build_exec_argv(cname, req.argv, req.timeout_s)
+            res = await self._runner(
+                exec_argv,
+                timeout_s=req.timeout_s,
+                stdin_bytes=None,
+            )
+
+        if res.timed_out:
+            await self._recover_after_timeout(
+                task_id,
+                kind,
+                res,
+                user_key=effective_user,
+                expected_gen=start_gen,
+            )
+            rec = self._boxes.get(key)
+
         if rec is not None:
             rec.last_used = self._clock()
         if kind == "sandbox":
@@ -946,10 +1368,10 @@ class RuntimeController:
         async with self._lock_for(key):
             cname = container_name(task_id, kind)
             vol = volume_name(task_id)
-            rm: ExecResponse = await self._runner(
-                [DEFAULT_RUNTIME_BIN, "rm", "-f", cname],
-                timeout_s=30,
-                stdin_bytes=None,
+            rec = self._boxes.get(key)
+            rm: ExecResponse = await self._force_remove_container(
+                cname,
+                rec.container_id if rec is not None else "",
             )
             if kind == "sandbox":
                 if remove_volume:

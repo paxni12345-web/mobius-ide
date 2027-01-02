@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -23,8 +24,12 @@ import pytest
 
 from mobius.errors import SandboxError
 from mobius.sandbox.manager import (
+    ExecRequest,
     ExecResponse,
+    RuntimeController,
     _build_network_probe_script,
+    _run_capped_subprocess,
+    container_name,
     network_preflight,
 )
 from tests.conftest import make_settings
@@ -68,7 +73,7 @@ def _ensure_image(tag: str, dockerfile: str) -> None:
         ca = Path("/usr/local/share/ca-certificates/jules-rootCA.crt")
         if ca.is_file():
             build_cmd[2:2] = ["--secret", f"id=extra_ca,src={ca}"]
-        _run(build_cmd, timeout=300)
+        _run(build_cmd, timeout=360)
 
 
 def _rm_containers(*names: str) -> None:
@@ -938,3 +943,465 @@ def test_real_nftables_canary_preflight_and_proxy_return_path(tmp_path: Path) ->
     finally:
         _rm_containers(c_pub, c_canary, c_prx, c_br, c_sbox, c_router)
         _rm_networks(n_pub, n_int, n_prx, n_br, n_sbox)
+
+
+def test_real_sandbox_pip_install_behind_nftables(tmp_path: Path) -> None:
+    """Real mobius-sandbox:1 runs pip install --user tabulate through real docker/nftables.conf."""
+    _ensure_image("mobius-sandbox:1", "docker/sandbox.Dockerfile")
+    _ensure_image("mobius-netprobe:test", "tests/netprobe.Dockerfile")
+
+    sfx = uuid4().hex[:6]
+    n_sbox = f"pip_sbox_{sfx}"
+    n_out = f"pip_out_{sfx}"
+    vol_ws = f"pip_ws_{sfx}"
+    c_router = f"pip_router_{sfx}"
+    c_sbox = f"pip_c_sbox_{sfx}"
+    resolv_path = tmp_path / "resolv.conf"
+    resolv_path.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8")
+    os.chmod(resolv_path, 0o644)
+
+    has_vm_mitm_ca = Path("/usr/local/share/ca-certificates/jules-rootCA.crt").is_file()
+    ca_args: list[str] = []
+    if has_vm_mitm_ca:
+        ca_args = [
+            "-v",
+            "/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro",
+            "-e",
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+            "-e",
+            "PIP_CERT=/etc/ssl/certs/ca-certificates.crt",
+        ]
+
+    try:
+        _run(["docker", "network", "create", "--internal", "--subnet", "172.30.0.0/24", n_sbox])
+        _run(["docker", "network", "create", n_out])
+        _run(["docker", "volume", "create", vol_ws])
+        _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "-v",
+                f"{vol_ws}:/workspace",
+                "mobius-sandbox:1",
+                "sh",
+                "-c",
+                "chown 1000:1000 /workspace && chmod 0700 /workspace",
+            ]
+        )
+
+        _run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                c_router,
+                "--cap-add=NET_ADMIN",
+                "--sysctl",
+                "net.ipv4.ip_forward=1",
+                "--network",
+                n_sbox,
+                "--ip",
+                "172.30.0.100",
+                "-v",
+                f"{ROOT / 'docker/nftables.conf'}:/etc/nftables.mobius.conf:ro",
+                "mobius-netprobe:test",
+                "sleep",
+                "infinity",
+            ]
+        )
+        _run(["docker", "network", "connect", n_out, c_router])
+
+        load_nft = _run(
+            ["docker", "exec", c_router, "nft", "-f", "/etc/nftables.mobius.conf"],
+            check=False,
+        )
+        if load_nft.returncode != 0:
+            assert 'log prefix "mobius-box "' in load_nft.stderr, load_nft.stderr
+            filtered_nft = (
+                "\n".join(
+                    line
+                    for line in (ROOT / "docker/nftables.conf")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if 'log prefix "mobius-box "' not in line
+                )
+                + "\n"
+            )
+            _run(
+                [
+                    "docker",
+                    "exec",
+                    "-i",
+                    c_router,
+                    "sh",
+                    "-c",
+                    "cat > /tmp/nft.no_log && nft -f /tmp/nft.no_log",
+                ],
+                stdin_text=filtered_nft,
+            )
+
+        nat_nft = (
+            "table ip mobius_nat {\n"
+            "  chain postrouting {\n"
+            "    type nat hook postrouting priority srcnat; policy accept;\n"
+            '    ip saddr 172.30.0.0/24 oifname != "lo" ip daddr != 172.30.0.0/24 masquerade\n'
+            "  }\n"
+            "}\n"
+        )
+        load_nat = _run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                c_router,
+                "sh",
+                "-c",
+                "cat > /tmp/nat.nft && nft -f /tmp/nat.nft",
+            ],
+            stdin_text=nat_nft,
+            check=False,
+        )
+        if load_nat.returncode != 0:
+            assert "No such file or directory" in load_nat.stderr, load_nat.stderr
+            out_route = _run(
+                ["docker", "exec", c_router, "ip", "-4", "route", "show", "default"]
+            ).stdout.split()
+            out_if = out_route[out_route.index("dev") + 1]
+            out_ip = _run(
+                ["docker", "exec", c_router, "ip", "-4", "-o", "addr", "show", "dev", out_if]
+            ).stdout.split()[3].split("/")[0]
+            snat_nft = (
+                "table ip mobius_nat {\n"
+                "  chain postrouting {\n"
+                "    type nat hook postrouting priority srcnat; policy accept;\n"
+                f'    ip saddr 172.30.0.0/24 oifname "{out_if}" '
+                f"ip daddr != 172.30.0.0/24 snat to {out_ip}\n"
+                "  }\n"
+                "}\n"
+            )
+            _run(
+                [
+                    "docker",
+                    "exec",
+                    "-i",
+                    c_router,
+                    "sh",
+                    "-c",
+                    "cat > /tmp/snat.nft && nft -f /tmp/snat.nft",
+                ],
+                stdin_text=snat_nft,
+            )
+
+        # Start a live TCP canary listener on the router to prove input/private blocking holds.
+        canary_srv = (
+            "import socket\n"
+            "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "s.bind(('172.30.0.100', 9090)); s.listen(16)\n"
+            "while True:\n"
+            "  c, _ = s.accept(); c.sendall(b'HOST'); c.close()\n"
+        )
+        _run(["docker", "exec", "-d", c_router, "python3", "-c", canary_srv])
+
+        # Start real mobius-sandbox:1 with all production hardening flags and explicit DNS.
+        _run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                c_sbox,
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--read-only",
+                "--tmpfs",
+                "/tmp",
+                "--env",
+                "HOME=/tmp",
+                "--env",
+                "PYTHONUSERBASE=/workspace/.local",
+                "--env",
+                "NPM_CONFIG_PREFIX=/workspace/.npm-global",
+                "--env",
+                "PATH=/workspace/.local/bin:/workspace/.npm-global/bin:/usr/local/bin:/usr/bin:/bin",
+                "--memory",
+                "2g",
+                "--pids-limit",
+                "256",
+                "--user",
+                "1000:1000",
+                "--network",
+                n_sbox,
+                "--ip",
+                "172.30.0.10",
+                "-v",
+                f"{vol_ws}:/workspace",
+                "-w",
+                "/workspace",
+                "-v",
+                f"{resolv_path}:/etc/resolv.conf:ro",
+                *ca_args,
+                "mobius-sandbox:1",
+            ]
+        )
+
+        # Set default route via c_router using a short-lived helper so c_sbox keeps --cap-drop ALL.
+        _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                f"container:{c_sbox}",
+                "--cap-add=NET_ADMIN",
+                "mobius-netprobe:test",
+                "ip",
+                "route",
+                "replace",
+                "default",
+                "via",
+                "172.30.0.100",
+            ]
+        )
+
+        net_cfg = _run(
+            [
+                "docker",
+                "exec",
+                c_sbox,
+                "python3",
+                "-c",
+                (
+                    "import pathlib\n"
+                    "resolv = pathlib.Path('/etc/resolv.conf').read_text()\n"
+                    "assert '1.1.1.1' in resolv and '8.8.8.8' in resolv, resolv\n"
+                    "assert '127.0.0.11' not in resolv, resolv\n"
+                    "gai = pathlib.Path('/etc/gai.conf').read_text()\n"
+                    "assert 'precedence ::ffff:0:0/96  100' in gai, gai\n"
+                    "routes = pathlib.Path('/proc/net/route').read_text()\n"
+                    "assert '64001EAC' in routes, routes\n"
+                    "print('SANDBOX_NET_CFG_OK')\n"
+                ),
+            ]
+        )
+        assert "SANDBOX_NET_CFG_OK" in net_cfg.stdout
+
+        # Firewall must still block host canary, metadata, and outbound SMTP.
+        fw_probe = _run(
+            [
+                "docker",
+                "exec",
+                c_sbox,
+                "python3",
+                "-c",
+                _build_network_probe_script(
+                    [("172.30.0.100", 9090), ("169.254.169.254", 80), ("1.1.1.1", 25)]
+                ),
+            ]
+        )
+        assert "OK" in fw_probe.stdout
+
+        pip_res = _run(
+            ["docker", "exec", c_sbox, "pip", "install", "--user", "tabulate"],
+            timeout=180,
+        )
+        assert pip_res.returncode == 0, pip_res.stdout + pip_res.stderr
+
+        use_res = _run(
+            [
+                "docker",
+                "exec",
+                c_sbox,
+                "python3",
+                "-c",
+                "import tabulate; print(tabulate.tabulate([['mobius', 42]], headers=['k', 'v']))",
+            ]
+        )
+        assert "mobius" in use_res.stdout and "42" in use_res.stdout
+    finally:
+        _rm_containers(c_sbox, c_router)
+        _rm_networks(n_sbox, n_out)
+        _run(["docker", "volume", "rm", "-f", vol_ws], check=False)
+
+
+async def test_real_sandbox_timeout_recovery_and_stdin_exec(tmp_path: Path) -> None:
+    """Real RuntimeController + _run_capped_subprocess: stdin EOF, timeout reap, pause restart."""
+    _ensure_image("mobius-sandbox:1", "docker/sandbox.Dockerfile")
+
+    sfx = uuid4().hex[:6]
+    tr_net = f"rec_net_{sfx}"
+    tid = uuid4()
+    cname = container_name(tid, "sandbox")
+    _run(["docker", "network", "create", tr_net])
+
+    async def _docker_runner(
+        argv: list[str],
+        *,
+        timeout_s: int = 30,
+        stdin_bytes: bytes | None = None,
+    ) -> ExecResponse:
+        if argv[0] != "nerdctl":
+            return await _run_capped_subprocess(argv, timeout_s=timeout_s, stdin_bytes=stdin_bytes)
+
+        mapped: list[str] = ["docker"]
+        subcmd = argv[1] if len(argv) > 1 else ""
+        i = 1
+        while i < len(argv):
+            tok = argv[i]
+            if subcmd == "run" and tok == "--runtime":
+                i += 2
+                continue
+            if subcmd == "run" and tok == "--network" and i + 1 < len(argv):
+                net_val = tr_net if argv[i + 1] == "mobius-box" else argv[i + 1]
+                mapped.extend(["--network", net_val])
+                i += 2
+                continue
+            if subcmd == "volume" and len(argv) > 2 and argv[2] == "create" and tok == "--opt":
+                i += 2
+                continue
+            mapped.append(tok)
+            i += 1
+
+        if subcmd == "volume" and len(argv) > 2 and argv[2] == "inspect":
+            # Ownership is initialized inside a real container volume below (non-root host safe).
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+
+        res = await _run_capped_subprocess(mapped, timeout_s=timeout_s, stdin_bytes=stdin_bytes)
+        if subcmd == "volume" and len(argv) > 2 and argv[2] == "create" and res.exit_code == 0:
+            vol = argv[-1]
+            await _run_capped_subprocess(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "-v",
+                    f"{vol}:/workspace",
+                    "mobius-sandbox:1",
+                    "sh",
+                    "-c",
+                    "chown 1000:1000 /workspace && chmod 0700 /workspace",
+                ],
+                timeout_s=30,
+                stdin_bytes=None,
+            )
+        return res
+
+    settings = make_settings(
+        tmp_path,
+        sandbox_data_dir=tmp_path / "sb-state",
+        workspace_quota_mode="volume",
+        workspace_quota_bytes=64 * 1024 * 1024,
+        sandbox_network=tr_net,
+    )
+    ctrl = RuntimeController(settings, runner=_docker_runner)
+    try:
+        # 1) Ensure box and verify basic echo works without -i.
+        await ctrl.ensure(tid, "sandbox")
+        r1 = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "HELLO_REAL"]))
+        assert r1.exit_code == 0 and not r1.timed_out and "HELLO_REAL" in r1.stdout
+
+        # 2) Verify small (64 B) and large (100 KiB > 48 KiB chunk threshold) stdin delivery.
+        stdin_check_py = (
+            "import hashlib, sys\n"
+            "d = sys.stdin.buffer.read()\n"
+            "print(len(d), hashlib.sha256(d).hexdigest())\n"
+        )
+        for payload in (b"A" * 64, bytes(i % 251 for i in range(100 * 1024))):
+            expected = f"{len(payload)} {hashlib.sha256(payload).hexdigest()}"
+            rs = await ctrl.exec_cmd(
+                tid,
+                "sandbox",
+                ExecRequest(
+                    argv=["python3", "-c", stdin_check_py],
+                    timeout_s=20,
+                    stdin_b64=base64.b64encode(payload).decode("ascii"),
+                ),
+            )
+            assert rs.exit_code == 0 and not rs.timed_out, rs.stderr
+            assert expected in rs.stdout
+
+        rw = await ctrl.exec_cmd(
+            tid,
+            "sandbox",
+            ExecRequest(
+                argv=["sh", "-c", "cat > /workspace/persist.txt"],
+                timeout_s=10,
+                stdin_b64=base64.b64encode(b"PERSIST_OK_123").decode("ascii"),
+            ),
+        )
+        assert rw.exit_code == 0 and not rw.timed_out, rw.stderr
+
+        # 3) Stage-1 timeout recovery: kill stray background processes and keep working.
+        rt = await ctrl.exec_cmd(
+            tid,
+            "sandbox",
+            ExecRequest(argv=["bash", "-lc", "sleep 120 & exec sleep 120"], timeout_s=2),
+        )
+        assert rt.timed_out is True
+
+        leftover = _run(
+            [
+                "docker",
+                "exec",
+                cname,
+                "python3",
+                "-c",
+                (
+                    "import os, pathlib\n"
+                    "found = []\n"
+                    "for e in os.listdir('/proc'):\n"
+                    "  if not e.isdigit(): continue\n"
+                    "  try: cmd = pathlib.Path(f'/proc/{e}/cmdline').read_bytes()\n"
+                    "  except OSError: continue\n"
+                    "  if b'sleep\\x00120' in cmd: found.append(e)\n"
+                    "assert not found, f'Stray sleep processes remained: {found}'\n"
+                    "print('NO_STRAY_PROCS')\n"
+                ),
+            ]
+        )
+        assert "NO_STRAY_PROCS" in leftover.stdout
+
+        ra = await ctrl.exec_cmd(
+            tid,
+            "sandbox",
+            ExecRequest(
+                argv=["bash", "-lc", "echo AFTER_TIMEOUT_OK && cat /workspace/persist.txt"],
+                timeout_s=10,
+            ),
+        )
+        assert ra.exit_code == 0 and not ra.timed_out
+        assert "AFTER_TIMEOUT_OK" in ra.stdout and "PERSIST_OK_123" in ra.stdout
+
+        # 4) Stage-2 hung-box recovery: pause container, verify automatic restart + data intact.
+        cid_before = _run(["docker", "inspect", "-f", "{{.Id}}", cname]).stdout.strip()
+        _run(["docker", "pause", cname])
+
+        rp = await ctrl.exec_cmd(
+            tid,
+            "sandbox",
+            ExecRequest(argv=["echo", "PAUSED_CMD"], timeout_s=2),
+        )
+        cid_after = _run(["docker", "inspect", "-f", "{{.Id}}", cname]).stdout.strip()
+        assert cid_after != cid_before, "Expected hung box to be recreated with a new container ID"
+        assert rp.exit_code == 0 and not rp.timed_out and "PAUSED_CMD" in rp.stdout
+
+        rr = await ctrl.exec_cmd(
+            tid,
+            "sandbox",
+            ExecRequest(
+                argv=["bash", "-lc", "echo AFTER_RESTART_OK && cat /workspace/persist.txt"],
+                timeout_s=10,
+            ),
+        )
+        assert rr.exit_code == 0 and not rr.timed_out
+        assert "AFTER_RESTART_OK" in rr.stdout and "PERSIST_OK_123" in rr.stdout
+    finally:
+        await ctrl.destroy(tid, "sandbox", remove_volume=True)
+        _rm_networks(tr_net)

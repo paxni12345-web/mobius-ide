@@ -60,7 +60,7 @@ class Sandbox:
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
-            self._http = httpx.AsyncClient(timeout=660.0)
+            self._http = httpx.AsyncClient(timeout=720.0)
         return self._http
 
     def _headers(self) -> dict[str, str]:

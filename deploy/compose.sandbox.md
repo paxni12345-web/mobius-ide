@@ -107,6 +107,11 @@ sudo nerdctl run -d --name mobius-proxy --restart unless-stopped \
   -v /opt/mobius/docker/squid.conf:/etc/squid/squid.conf:ro \
   ubuntu/squid:6.6-24.04_beta
 
+# เปิด IPv4 forwarding (จำเป็นสำหรับเครื่องแยกที่ไม่ได้รัน Docker เพื่อส่งต่อ traffic จาก 172.30.0.0/24 ออกเน็ต)
+sudo sysctl -w net.ipv4.ip_forward=1
+# ทำให้คงอยู่หลังรีบูต:
+# echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-mobius.conf >/dev/null
+
 # โหลด firewall ตาม spec 23 (รวมกฎขากลับจาก proxy 172.31.0.2:3128)
 sudo modprobe nf_log_syslog || true
 sudo nft -f /opt/mobius/docker/nftables.conf

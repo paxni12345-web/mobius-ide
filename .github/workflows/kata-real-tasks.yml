@@ -297,11 +297,16 @@ jobs:
           echo "=== SYSTEMD JOURNAL (SCRUBBED) ==="
           sudo journalctl -u mobius-sandbox-manager --no-pager \
             | python3 scripts/run_kata_real_tasks.py scrub-stdin || true
+          echo "=== CONTAINERD JOURNAL (SCRUBBED) ==="
+          sudo journalctl -u containerd -n 100 --no-pager \
+            | python3 scripts/run_kata_real_tasks.py scrub-stdin || true
           echo "=== COMPOSE LOGS (SCRUBBED) ==="
           docker compose logs --no-color api worker \
             | python3 scripts/run_kata_real_tasks.py scrub-stdin || true
           echo "=== NERDCTL PS -A ==="
           sudo nerdctl --address /run/containerd/containerd.sock ps -a || true
+          echo "=== NFTABLES TABLE inet mobius ==="
+          sudo nft list table inet mobius || true
           echo "=== TEARDOWN ==="
           docker compose down -v || true
           rm -f .env

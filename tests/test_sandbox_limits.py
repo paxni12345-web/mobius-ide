@@ -11,11 +11,13 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from mobius.errors import SandboxError
 from mobius.sandbox.manager import (
     ExecRequest,
     ExecResponse,
     QuotaExceededError,
     RuntimeController,
+    build_exec_argv,
     build_run_argv,
     create_manager_app,
     parse_byte_size,
@@ -331,3 +333,191 @@ async def test_volume_retention_workspace_quota_daily_quota_and_cpu_guard(
     vol_ls_output = f"mobius-{vol_tid}\n"
     await vol_ctrl.destroy(vol_tid, "sandbox", remove_volume=True)
     assert f"mobius-{vol_tid}" in removed_volumes
+
+
+def test_build_exec_argv_omits_interactive_and_uses_kill_after() -> None:
+    argv = build_exec_argv("mobius-abc", ["echo", "hi"], 15)
+    assert "-i" not in argv
+    assert argv == ["nerdctl", "exec", "mobius-abc", "timeout", "-k", "2", "15", "echo", "hi"]
+    argv_i = build_exec_argv("mobius-abc", ["cat"], 15, interactive=True)
+    assert "-i" in argv_i
+
+
+async def test_ensure_retries_on_git_init_timeout_and_fails_closed(tmp_path: Path) -> None:
+    run_count = 0
+    rm_count = 0
+    probe_outcomes = [
+        ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True),
+        ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False),
+    ]
+
+    async def _runner(
+        argv: list[str], *, timeout_s: int = 30, stdin_bytes: bytes | None = None
+    ) -> ExecResponse:
+        nonlocal run_count, rm_count
+        _ = timeout_s, stdin_bytes
+        if argv[:2] == ["nerdctl", "inspect"]:
+            return ExecResponse(exit_code=1, stdout="", stderr="missing", timed_out=False)
+        if argv[:2] == ["nerdctl", "run"]:
+            run_count += 1
+            return ExecResponse(
+                exit_code=0, stdout=f"{run_count:064x}\n", stderr="", timed_out=False
+            )
+        if argv[:2] == ["nerdctl", "rm"]:
+            rm_count += 1
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[:2] == ["nerdctl", "exec"] and "git init" in " ".join(argv):
+            return probe_outcomes.pop(0)
+        return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+
+    settings = make_settings(
+        tmp_path,
+        sandbox_data_dir=tmp_path / "sb-ensure",
+        workspace_quota_mode="volume",
+        workspace_quota_bytes=16 * 1024 * 1024,
+    )
+    ctrl = RuntimeController(settings, runner=_runner)
+    tid = uuid4()
+    await ctrl.ensure(tid, "sandbox")
+    assert run_count == 2
+    assert rm_count == 1
+
+    # When both attempts fail the readiness probe, ensure() raises SandboxError.
+    probe_outcomes.extend(
+        [
+            ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True),
+            ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True),
+        ]
+    )
+    with pytest.raises(SandboxError, match="Failed to initialize healthy box"):
+        await ctrl.ensure(uuid4(), "sandbox")
+
+
+async def test_exec_cmd_recovers_from_quota_timeout_and_stage1_vs_stage2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    cid_seq = 0
+    du_outcomes = [
+        ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True),
+        ExecResponse(exit_code=0, stdout="1024\t/workspace\n", stderr="", timed_out=False),
+    ]
+    cmd_outcome = ExecResponse(exit_code=0, stdout="RECOVERED_OK\n", stderr="", timed_out=False)
+    reap_outcome = ExecResponse(
+        exit_code=0, stdout="MOBIUS_HEALTH_OK\n", stderr="", timed_out=False
+    )
+
+    async def _runner(
+        argv: list[str], *, timeout_s: int = 30, stdin_bytes: bytes | None = None
+    ) -> ExecResponse:
+        nonlocal cid_seq
+        _ = timeout_s, stdin_bytes
+        calls.append(argv)
+        if argv[:2] == ["nerdctl", "inspect"]:
+            return ExecResponse(exit_code=1, stdout="", stderr="missing", timed_out=False)
+        if argv[:2] == ["nerdctl", "run"]:
+            cid_seq += 1
+            return ExecResponse(
+                exit_code=0, stdout=f"{cid_seq:064x}\n", stderr="", timed_out=False
+            )
+        if argv[:2] == ["nerdctl", "exec"] and "du" in argv:
+            if du_outcomes:
+                return du_outcomes.pop(0)
+            return ExecResponse(
+                exit_code=0, stdout="1024\t/workspace\n", stderr="", timed_out=False
+            )
+        if argv[:2] == ["nerdctl", "exec"] and "MOBIUS_HEALTH_OK" in " ".join(argv):
+            return reap_outcome
+        if argv[:2] == ["nerdctl", "exec"] and "git init" in " ".join(argv):
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        if argv[:2] == ["nerdctl", "exec"] and "user-cmd" in " ".join(argv):
+            return cmd_outcome
+        return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+
+    settings = make_settings(
+        tmp_path,
+        sandbox_data_dir=tmp_path / "sb-rec",
+        workspace_quota_mode="volume",
+        workspace_quota_bytes=16 * 1024 * 1024,
+    )
+    ctrl = RuntimeController(settings, runner=_runner)
+    tid = uuid4()
+    await ctrl.ensure(tid, "sandbox")
+    assert cid_seq == 1
+
+    # 1) Quota timeout (du returns -9) triggers box restart before running user-cmd.
+    res_q = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "user-cmd"]))
+    assert res_q.exit_code == 0 and res_q.stdout == "RECOVERED_OK\n"
+    assert cid_seq == 2
+
+    # 1b) Runtime-level container state error (paused/no running task) also restarts;
+    # a normal guest "du:" error does not.
+    du_outcomes.extend(
+        [
+            ExecResponse(
+                exit_code=1,
+                stdout="",
+                stderr="Error: container has no running task",
+                timed_out=False,
+            ),
+            ExecResponse(
+                exit_code=1,
+                stdout="",
+                stderr="du: cannot access '/workspace/missing is paused': No such file",
+                timed_out=False,
+            ),
+        ]
+    )
+    res_qp = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "user-cmd"]))
+    assert res_qp.exit_code == 0 and res_qp.stdout == "RECOVERED_OK\n"
+    assert cid_seq == 3
+
+    # 2) Inner timeout (exit_code=124) uses Stage-1 reap without restarting VM.
+    cmd_outcome = ExecResponse(exit_code=124, stdout="", stderr="", timed_out=True)
+    res_s1 = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "user-cmd"]))
+    assert res_s1.timed_out is True
+    assert cid_seq == 3
+
+    # 3) Stage-1 reap failure escalates to Stage-2 restart.
+    reap_outcome = ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True)
+    res_s2a = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "user-cmd"]))
+    assert res_s2a.timed_out is True
+    assert cid_seq == 4
+
+    # 4) Outer kill (exit_code=-9) goes directly to Stage-2 restart without Stage-1 reap.
+    calls.clear()
+    cmd_outcome = ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True)
+    res_s2b = await ctrl.exec_cmd(tid, "sandbox", ExecRequest(argv=["echo", "user-cmd"]))
+    assert res_s2b.timed_out is True
+    assert cid_seq == 5
+    assert not any("MOBIUS_HEALTH_OK" in " ".join(c) for c in calls)
+
+    # 5) _force_remove_container kills wedged shim PIDs and retries nerdctl rm -f.
+    killed_cids: list[str] = []
+    rm_attempts = 0
+    cid_hex = "ab" * 32
+
+    def _fake_kill(cid: str) -> list[int]:
+        killed_cids.append(cid)
+        return [4242]
+
+    monkeypatch.setattr("mobius.sandbox.manager._kill_container_shim_processes", _fake_kill)
+
+    async def _rm_runner(
+        argv: list[str], *, timeout_s: int = 30, stdin_bytes: bytes | None = None
+    ) -> ExecResponse:
+        nonlocal rm_attempts
+        _ = timeout_s, stdin_bytes
+        if argv[:2] == ["nerdctl", "rm"]:
+            rm_attempts += 1
+            if rm_attempts == 1:
+                return ExecResponse(exit_code=-9, stdout="", stderr="", timed_out=True)
+            return ExecResponse(exit_code=0, stdout="", stderr="", timed_out=False)
+        return ExecResponse(exit_code=0, stdout=f"{cid_hex}\n", stderr="", timed_out=False)
+
+    ctrl_rm = RuntimeController(settings, runner=_rm_runner)
+    rm_final = await ctrl_rm._force_remove_container("mobius-test", cid_hex)
+    assert rm_final.exit_code == 0
+    assert killed_cids == [cid_hex]
+    assert rm_attempts == 2
